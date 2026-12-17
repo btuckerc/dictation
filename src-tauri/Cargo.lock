@@ -2611,14 +2611,15 @@ dependencies = [
 
 [[package]]
 name = "handy-keys"
-version = "0.3.4"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a007b6c921d3273fd88aac45b516eee01e5a9dc2d76bb6f1a981500cc0d818a"
+checksum = "d1043cdf9ca64d22a93f3ddecbf5d43395ff7433249d6b515e378f04e69bb3d6"
 dependencies = [
  "bitflags 2.11.0",
  "block2",
  "evdev",
  "libc",
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
