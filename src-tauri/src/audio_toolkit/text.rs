@@ -316,16 +316,30 @@ const UNIVERSAL_FILLER_WORDS: &[&str] = &[
     "uh", "uhm", "umm", "uhh", "uhhh", "ehh", "ehm", "ahm", "hmm", "hm", "mmm", "хм", "ммм",
 ];
 
+fn filler_patterns(words: &[impl AsRef<str>]) -> Vec<Regex> {
+    words
+        .iter()
+        .filter_map(|word| {
+            Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word.as_ref()))).ok()
+        })
+        .collect()
+}
+
+static UNIVERSAL_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(UNIVERSAL_FILLER_WORDS));
+
 /// Filler words that are only safe to remove with evidence for the output
 /// language, because the same token is a real word elsewhere (e.g. Portuguese
 /// "um" = "a/an", German "um" = "at/around", Spanish "ha" = "has").
-fn gated_filler_words_for_language(lang: &str) -> &'static [&'static str] {
+fn gated_filler_words_for_language(lang: &str) -> &'static [Regex] {
+    static EN: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(&["um", "ah", "eh", "ha"]));
+    static DE: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(&["äh", "ähm"]));
+    static FR: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(&["euh"]));
     let base_lang = lang.split(&['-', '_'][..]).next().unwrap_or(lang);
 
     match base_lang {
-        "en" => &["um", "ah", "eh", "ha"],
-        "de" => &["äh", "ähm"],
-        "fr" => &["euh"],
+        "en" => &EN,
+        "de" => &DE,
+        "fr" => &FR,
         _ => &[],
     }
 }
@@ -400,28 +414,27 @@ pub fn remove_filler_words(
         return text.to_string();
     }
 
-    // Build filler patterns from custom list or the built-in tiers
-    let patterns: Vec<Regex> = match custom_filler_words {
-        Some(words) => words
-            .iter()
-            .filter_map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).ok())
-            .collect(),
-        None => UNIVERSAL_FILLER_WORDS
-            .iter()
-            .chain(
-                language
-                    .language()
-                    .map(gated_filler_words_for_language)
-                    .unwrap_or_default(),
-            )
-            .map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).unwrap())
-            .collect(),
+    // Keep the original replacement order. Only cache the fixed built-in lists.
+    let custom;
+    let (patterns, gated): (&[Regex], &[Regex]) = match custom_filler_words {
+        Some(words) => {
+            custom = filler_patterns(words);
+            (&custom, &[])
+        }
+        None => (
+            &UNIVERSAL_PATTERNS,
+            language
+                .language()
+                .map(gated_filler_words_for_language)
+                .unwrap_or_default(),
+        ),
     };
 
-    // Remove filler words
     let mut filtered = text.to_string();
-    for pattern in &patterns {
-        filtered = pattern.replace_all(&filtered, "").to_string();
+    for pattern in patterns.iter().chain(gated) {
+        if let std::borrow::Cow::Owned(updated) = pattern.replace_all(&filtered, "") {
+            filtered = updated;
+        }
     }
 
     filtered

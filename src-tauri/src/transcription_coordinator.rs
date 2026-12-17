@@ -456,8 +456,13 @@ impl CoordinatorState {
                     .then(|| self.begin_processing(input.binding_id, input.hotkey_string));
             }
             if input.is_pressed {
-                // Preserve the existing grace behavior for a held recording.
                 self.pending_release = None;
+            } else if cfg!(target_os = "macos")
+                && (input.hotkey_string.eq_ignore_ascii_case("fn")
+                    || input.hotkey_string.eq_ignore_ascii_case("function"))
+            {
+                // The standalone Fn modifier has no X11 auto-repeat key-up pairs.
+                return Some(self.begin_processing(input.binding_id, input.hotkey_string));
             } else {
                 self.pending_release = Some(PendingRelease {
                     binding_id: input.binding_id,
@@ -1832,6 +1837,32 @@ mod tests {
             state.on_input(double_input(true), t + ms(300)),
             Some(Effect::Stop { .. })
         ));
+    }
+
+    #[test]
+    fn fn_hold_release_skips_repeat_grace_only_on_macos() {
+        let mut state = CoordinatorState::new();
+        let t = Instant::now();
+        let key = |pressed| InputEvent {
+            hotkey_string: "fn".into(),
+            ..double_input(pressed)
+        };
+        state.on_input(key(true), t);
+        assert!(matches!(
+            state.on_timer_expired(t + ms(300)),
+            Some(Effect::Start { .. })
+        ));
+        let effect = state.on_input(key(false), t + ms(400));
+        if cfg!(target_os = "macos") {
+            assert!(matches!(effect, Some(Effect::Stop { .. })));
+            assert!(state.grace_deadline().is_none());
+        } else {
+            assert!(effect.is_none());
+            assert!(matches!(
+                state.on_grace_expired(),
+                Some(Effect::Stop { .. })
+            ));
+        }
     }
 
     #[test]

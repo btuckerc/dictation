@@ -102,7 +102,7 @@ enum StreamCmd {
     Feed(Vec<f32>),
     /// Flush the stream and reply with the final text, or `None` if no stream
     /// was ever active (caller should fall back to batch transcription).
-    Finalize(mpsc::Sender<Option<FinalizedStreamText>>),
+    Finalize(Instant, mpsc::Sender<Option<FinalizedStreamText>>),
     Cancel,
 }
 
@@ -914,7 +914,7 @@ impl TranscriptionManager {
     /// model can't stream, the worker idles until finalize/cancel and reports
     /// `None` so the caller falls back to batch transcription. Frames sent
     /// before the stream begins queue on the channel and are not lost.
-    pub fn start_stream(&self) {
+    pub fn start_stream(&self, live_overlay: bool) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
             return;
@@ -932,10 +932,10 @@ impl TranscriptionManager {
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, worker_id, live_overlay));
     }
 
-    fn run_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, worker_id: u64) {
+    fn run_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, worker_id: u64, live_overlay: bool) {
         let _worker = StreamWorkerGuard {
             worker_id,
             active_stream_worker: Arc::clone(&self.active_stream_worker),
@@ -1102,7 +1102,11 @@ impl TranscriptionManager {
                                     update.audio_committed_ms,
                                     update.buffered_ms,
                                 );
-                                if update.committed_changed || update.tentative_changed {
+                                // Only the live overlay consumes intermediate text. Finalization
+                                // still reads the full transcript for every streaming session.
+                                if live_overlay
+                                    && (update.committed_changed || update.tentative_changed)
+                                {
                                     let text = stream.text();
                                     perf.record_emit();
                                     self.emit_stream_text(&text.committed, &text.tentative);
@@ -1115,7 +1119,7 @@ impl TranscriptionManager {
                             }
                         }
                     }
-                    StreamCmd::Finalize(reply) => {
+                    StreamCmd::Finalize(requested, reply) => {
                         let finalize_start = Instant::now();
                         let result = match stream.finalize() {
                             // After finalize the committed prefix holds the full
@@ -1159,6 +1163,11 @@ impl TranscriptionManager {
                             Some(finalized) => finalized.text.len(),
                             _ => 0,
                         };
+                        debug!(
+                            "Stream stop: queue={:?} finalize={:?}",
+                            finalize_start.duration_since(requested),
+                            finalize_start.elapsed()
+                        );
                         perf.log_finalized(chars);
                         finalize_reply = Some(reply);
                         finalize_result = Some(result);
@@ -1220,7 +1229,10 @@ impl TranscriptionManager {
             return Ok(None);
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.send(StreamCmd::Finalize(reply_tx)).is_err() {
+        if tx
+            .send(StreamCmd::Finalize(Instant::now(), reply_tx))
+            .is_err()
+        {
             return Ok(None);
         }
         let finalized = match reply_rx.recv_timeout(STREAM_FINALIZE_REPLY_TIMEOUT) {
@@ -1237,6 +1249,7 @@ impl TranscriptionManager {
         };
 
         let settings = get_settings(&self.app_handle);
+        let filter_start = Instant::now();
         // Streaming models do not receive a decode prompt, so custom words
         // always go through the shared fuzzy post-correction path.
         let filtered = post_process_transcription_text(
@@ -1246,6 +1259,8 @@ impl TranscriptionManager {
             &finalized.output_language,
             &finalized.supported_languages,
         );
+
+        debug!("Stream text filtering took {:?}", filter_start.elapsed());
 
         // Empty output is retried on the same engine by the batch path.
         if filtered.trim().is_empty() {
@@ -1971,7 +1986,7 @@ fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             StreamCmd::Feed(_) => {}
-            StreamCmd::Finalize(reply) => {
+            StreamCmd::Finalize(_, reply) => {
                 let _ = reply.send(None);
                 break;
             }

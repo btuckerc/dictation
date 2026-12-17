@@ -568,8 +568,9 @@ impl ShortcutAction for TranscribeAction {
         } else {
             VadPolicy::Offline
         };
+        let live_overlay = should_use_streaming_overlay(&settings, model_supports_streaming);
         if model_supports_streaming {
-            tm.start_stream();
+            tm.start_stream(live_overlay);
         }
         let plan_elapsed = plan_started.elapsed();
 
@@ -577,7 +578,7 @@ impl ShortcutAction for TranscribeAction {
         // doesn't stream (or whose capability is not known yet) gets the compact
         // pill instead of an oversized transparent live window.
         let overlay_started = Instant::now();
-        if should_use_streaming_overlay(&settings, model_supports_streaming) {
+        if live_overlay {
             utils::show_streaming_overlay(app);
         } else if settings.show_overlay {
             show_recording_overlay(app);
