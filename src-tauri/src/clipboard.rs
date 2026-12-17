@@ -806,11 +806,8 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             )?;
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
-            // Receipt-sequenced paste (#502): restore the clipboard
-            // after the target actually reads the transcript, not on a timer.
-            // On success it fully handles the paste (including auto-submit and
-            // clipboard handling) asynchronously; on failure fall through to
-            // the legacy path untouched.
+            // A macOS snapshot failure can mean a newer copy arrived.
+            // Retrying via fixed delays would overwrite that copy.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if settings.reliable_paste {
                 let reliable_result = with_enigo(&app_handle, |enigo| {
@@ -819,11 +816,16 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                         &app_handle,
                         &paste_method,
                         enigo,
+                        #[cfg(target_os = "windows")]
                         settings.auto_submit,
+                        #[cfg(target_os = "windows")]
                         settings.auto_submit_key,
                         settings.clipboard_handling,
                     )
                 });
+                #[cfg(target_os = "macos")]
+                return reliable_result;
+                #[cfg(target_os = "windows")]
                 match reliable_result {
                     Ok(()) => return Ok(()),
                     Err(e) => {

@@ -570,6 +570,7 @@
         }
       },
       "autoSubmit": {
+        "manualSubmit": "Press Return yourself when using Reliable Paste on macOS. Clipboard reads cannot confirm which app received the text.",
         "title": "Auto Submit",
         "description": "Automatically send the selected key combination after text insertion. Cmd+Enter applies on macOS, while Windows/Linux use Super+Enter.",
         "options": {

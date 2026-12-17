@@ -21,14 +21,12 @@ use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSInteger, NSObject, NSString};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use super::snapshot::Snapshot;
 use super::{evaluate, send_chord, TxState, WaitDecision};
-use crate::clipboard::send_return_key;
-use crate::input::EnigoState;
-use crate::settings::{AutoSubmitKey, ClipboardHandling, PasteMethod};
+use crate::settings::{ClipboardHandling, PasteMethod};
 
 /// Concealment marker types declared alongside the text so that well-behaved
 /// third-party clipboard managers (Maccy, Paste, ...) skip the transcript.
@@ -99,8 +97,6 @@ struct MacPending {
     original: Snapshot,
     change_count: NSInteger,
     provider: Option<Retained<HandyPasteProvider>>,
-    auto_submit: bool,
-    auto_submit_key: AutoSubmitKey,
     /// ClipboardHandling::CopyToClipboard — instead of restoring, settle by
     /// re-writing the transcript as plain text (without the concealment
     /// markers), so clipboard managers record it and it outlives the promise.
@@ -114,15 +110,9 @@ struct MacPending {
 /// settles it before snapshotting (see `flush_pending`).
 static PENDING: Mutex<Option<Arc<Mutex<MacPending>>>> = Mutex::new(None);
 
-/// Settles a transaction exactly once: sends the owed auto-submit Enter and
-/// restores the previous clipboard, guarded so we never clobber a newer copy.
-/// Must run on the main thread. Uses the already-locked enigo when called
-/// from within `paste` (which holds the lock), otherwise locks it itself.
-fn settle(
-    pending: &Arc<Mutex<MacPending>>,
-    app_handle: &AppHandle,
-    enigo: Option<&mut enigo::Enigo>,
-) {
+/// Restore at most once on the main thread. A pasteboard read cannot
+/// identify the reader, so it must never authorize sending Return.
+fn settle(pending: &Arc<Mutex<MacPending>>, app_handle: &AppHandle) {
     let mut p = match pending.lock() {
         Ok(p) => p,
         Err(_) => return,
@@ -132,33 +122,8 @@ fn settle(
     }
     p.settled = true;
 
-    let (receipt_seen, ownership_lost) = match p.state.lock() {
-        Ok(st) => (
-            st.any_receipt_after_injection() && !st.injection_failed && !st.cancelled,
-            st.ownership_lost,
-        ),
-        Err(_) => (false, true),
-    };
-
-    let still_ours =
-        !ownership_lost && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
-    // Auto-submit only once the target demonstrably read the transcript;
-    // pressing Enter after an unconfirmed paste could submit stale content.
-    if p.auto_submit && receipt_seen && still_ours {
-        match enigo {
-            Some(e) => {
-                let _ = send_return_key(e, p.auto_submit_key);
-            }
-            None => {
-                if let Some(enigo_state) = app_handle.try_state::<EnigoState>() {
-                    if let Ok(mut e) = enigo_state.lock() {
-                        let _ = send_return_key(&mut e, p.auto_submit_key);
-                    }
-                }
-            }
-        }
-    }
-
+    let still_ours = p.state.lock().is_ok_and(|st| !st.ownership_lost)
+        && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
     if !still_ours {
         info!("[reliable-paste] clipboard changed externally; leaving it untouched");
     } else if p.preserve_transcript {
@@ -182,13 +147,13 @@ fn settle(
 
 /// If a previous transaction is still holding the clipboard, settle it now so
 /// the caller's snapshot captures the user's original clipboard content.
-fn flush_pending(app_handle: &AppHandle, enigo: &mut enigo::Enigo) {
+fn flush_pending(app_handle: &AppHandle) {
     let previous = match PENDING.lock() {
         Ok(mut slot) => slot.take(),
         Err(_) => None,
     };
     if let Some(previous) = previous {
-        settle(&previous, app_handle, Some(enigo));
+        settle(&previous, app_handle);
     }
 }
 
@@ -238,7 +203,7 @@ fn spawn_waiter(pending: Arc<Mutex<MacPending>>, app_handle: AppHandle) {
         let pending_for_finish = pending.clone();
         let app_for_finish = app_handle.clone();
         let _ = app_handle.run_on_main_thread(move || {
-            settle(&pending_for_finish, &app_for_finish, None);
+            settle(&pending_for_finish, &app_for_finish);
             if let Ok(mut slot) = PENDING.lock() {
                 let is_us = slot
                     .as_ref()
@@ -257,20 +222,15 @@ pub(super) fn run(
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
     enigo: &mut enigo::Enigo,
-    auto_submit: bool,
-    auto_submit_key: AutoSubmitKey,
     clipboard_handling: ClipboardHandling,
 ) -> Result<(), String> {
     // Settle any previous transaction first so the snapshot below captures the
     // user's original clipboard, not the previous transcript.
-    flush_pending(app_handle, enigo);
+    flush_pending(app_handle);
 
     let pasteboard = NSPasteboard::generalPasteboard();
     let before = pasteboard.changeCount();
     let original = Snapshot::read(&pasteboard);
-    if before != pasteboard.changeCount() {
-        return Err("Clipboard changed during snapshot".into());
-    }
 
     let state = Arc::new(Mutex::new(TxState::new()));
     let provider = HandyPasteProvider::new(state.clone(), text.to_string());
@@ -281,6 +241,9 @@ pub(super) fn run(
     }
     let types = NSArray::from_retained_slice(&types);
 
+    if before != pasteboard.changeCount() {
+        return Err("Clipboard changed during snapshot".into());
+    }
     // declareTypes:owner: clears the pasteboard and puts our promise on it;
     // the return value is the new changeCount.
     let change_count: NSInteger =
@@ -319,8 +282,6 @@ pub(super) fn run(
         original,
         change_count,
         provider: Some(provider),
-        auto_submit,
-        auto_submit_key,
         preserve_transcript: clipboard_handling == ClipboardHandling::CopyToClipboard,
         transcript: text.to_string(),
         settled: false,
@@ -336,13 +297,7 @@ pub(super) fn run(
 /// A promised item cannot outlive the process. Restore while AppKit can
 /// still serve the promise, without submitting anything on shutdown.
 pub(crate) fn finish_on_exit(app: &AppHandle) {
-    let pending = PENDING.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(pending) = pending {
-        if let Ok(mut p) = pending.lock() {
-            p.auto_submit = false;
-        }
-        settle(&pending, app, None);
-    }
+    flush_pending(app);
 }
 
 #[cfg(test)]

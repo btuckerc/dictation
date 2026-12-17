@@ -176,5 +176,24 @@ for (const fallback of [false, true]) {
       .toBe(false);
     await send("hide-overlay");
     await expect(orb).not.toHaveClass(/shown/);
+
+    // A disconnected microphone cannot send a final silence packet.
+    await send("show-overlay", "recording");
+    await expect(orb).toHaveClass(/shown/);
+    await send("overlay-design", "pill");
+    await send("recording-ready");
+    const center = page.locator(".swave line").nth(6);
+    await expect(center).toBeAttached();
+    const height = () =>
+      center.evaluate(
+        (line) =>
+          Number(line.getAttribute("y2")) - Number(line.getAttribute("y1")),
+      );
+    for (const reducedMotion of ["reduce", "no-preference"] as const) {
+      await page.emulateMedia({ reducedMotion });
+      await send("mic-level", Array(16).fill(0.8));
+      await expect.poll(height, { intervals: [15] }).toBeGreaterThan(2);
+      await expect.poll(height).toBeLessThan(0.02);
+    }
   });
 }

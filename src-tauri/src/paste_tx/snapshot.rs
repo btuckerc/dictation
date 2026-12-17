@@ -1,7 +1,9 @@
 //! Preserve native representations, including rich text, file URLs and images.
 //! Avoid decoding a full bitmap on the main thread just to put it back.
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardWriting,
+};
 use objc2_foundation::{NSArray, NSData, NSString};
 
 pub(super) struct Snapshot(Vec<Vec<(String, Vec<u8>)>>);
@@ -30,14 +32,18 @@ impl Snapshot {
         for formats in &self.0 {
             let item = NSPasteboardItem::new();
             for (kind, data) in formats {
-                item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind));
+                if !item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind)) {
+                    return false;
+                }
             }
             objects.push(ProtocolObject::from_retained(item));
         }
         if board.changeCount() != expected {
             return false;
         }
-        board.clearContents();
+        // AppKit does not expose the source's sharing policy. Never widen
+        // a device-only copy to Universal Clipboard during restoration.
+        board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
         objects.is_empty() || board.writeObjects(&NSArray::from_retained_slice(&objects))
     }
 }

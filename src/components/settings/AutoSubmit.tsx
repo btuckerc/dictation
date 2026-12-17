@@ -20,9 +20,16 @@ export const AutoSubmit: React.FC<AutoSubmitProps> = React.memo(
     const { getSetting, updateSetting, isUpdating } = useSettings();
 
     const enabled = getSetting("auto_submit") ?? false;
+    const manualSubmit =
+      osType === "macos" &&
+      getSetting("reliable_paste") &&
+      ["ctrl_v", "ctrl_shift_v", "shift_insert"].includes(
+        getSetting("paste_method") ?? "ctrl_v",
+      );
     const selectedKey = (getSetting("auto_submit_key") ||
       "enter") as AutoSubmitKey;
-    const selectedValue: AutoSubmitOptionValue = enabled ? selectedKey : "off";
+    const selectedValue: AutoSubmitOptionValue =
+      enabled && !manualSubmit ? selectedKey : "off";
     const submitWithMetaLabel =
       osType === "macos"
         ? t("settings.advanced.autoSubmit.options.cmdEnter")
@@ -64,7 +71,11 @@ export const AutoSubmit: React.FC<AutoSubmitProps> = React.memo(
     return (
       <SettingContainer
         title={t("settings.advanced.autoSubmit.title")}
-        description={t("settings.advanced.autoSubmit.description")}
+        description={t(
+          manualSubmit
+            ? "settings.advanced.autoSubmit.manualSubmit"
+            : "settings.advanced.autoSubmit.description",
+        )}
         descriptionMode={descriptionMode}
         grouped={grouped}
       >
@@ -72,7 +83,11 @@ export const AutoSubmit: React.FC<AutoSubmitProps> = React.memo(
           options={autoSubmitOptions}
           selectedValue={selectedValue}
           onSelect={handleAutoSubmitSelect}
-          disabled={isUpdating("auto_submit") || isUpdating("auto_submit_key")}
+          disabled={
+            manualSubmit ||
+            isUpdating("auto_submit") ||
+            isUpdating("auto_submit_key")
+          }
         />
       </SettingContainer>
     );

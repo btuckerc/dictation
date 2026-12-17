@@ -1,4 +1,4 @@
-//! Receipt-sequenced clipboard paste ("reliable paste", debug-gated).
+//! Receipt-sequenced clipboard paste ("reliable paste").
 //!
 //! The legacy clipboard paste (`clipboard::paste_via_clipboard`) restores the
 //! previous clipboard after a fixed delay. The paste keystroke is only
@@ -15,7 +15,7 @@
 //! - macOS: `declareTypes:owner:` with an owner object, the pasteboard calls
 //!   `pasteboard:provideDataForType:` on read.
 //!
-//! Two rules make the receipt trustworthy:
+//! A receipt cannot identify the consumer. Two rules govern restoration:
 //!
 //! 1. Only receipts observed *after* the paste chord was injected count. A
 //!    read before that is an eager third party (clipboard manager, antivirus)
@@ -185,19 +185,16 @@ pub(crate) fn send_chord(
     crate::input::send_paste_chord_deferred(app_handle, enigo, &chord, CHORD_HOLD)
 }
 
-/// Attempts the receipt-sequenced paste. Returns `Err` before anything has
-/// been published when the platform transaction cannot start, in which case
-/// the caller should fall back to the legacy paste path. On `Ok`, publishing
-/// and chord injection have completed and the guarded restore (plus
-/// auto-submit) finishes asynchronously.
+/// Starts a guarded clipboard transaction. Only Windows supports
+/// automatic submission here. On macOS, propagate setup errors to the UI.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn try_reliable_paste(
     text: &str,
     app_handle: &tauri::AppHandle,
     paste_method: &crate::settings::PasteMethod,
     enigo: &mut enigo::Enigo,
-    auto_submit: bool,
-    auto_submit_key: crate::settings::AutoSubmitKey,
+    #[cfg(target_os = "windows")] auto_submit: bool,
+    #[cfg(target_os = "windows")] auto_submit_key: crate::settings::AutoSubmitKey,
     clipboard_handling: crate::settings::ClipboardHandling,
 ) -> Result<(), String> {
     platform::run(
@@ -205,7 +202,9 @@ pub(crate) fn try_reliable_paste(
         app_handle,
         paste_method,
         enigo,
+        #[cfg(target_os = "windows")]
         auto_submit,
+        #[cfg(target_os = "windows")]
         auto_submit_key,
         clipboard_handling,
     )

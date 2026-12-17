@@ -145,7 +145,9 @@ const RecordingOverlay: React.FC = () => {
         frame = requestAnimationFrame(animate);
       }
     };
+    let pillExpiry: number | undefined;
     const reset = () => {
+      clearTimeout(pillExpiry);
       stop();
       targets.fill(RESTING_HEIGHT);
       heights.fill(RESTING_HEIGHT);
@@ -153,6 +155,7 @@ const RecordingOverlay: React.FC = () => {
       paint();
     };
     const settle = () => {
+      clearTimeout(pillExpiry);
       targets.fill(RESTING_HEIGHT);
       schedule();
     };
@@ -229,6 +232,7 @@ const RecordingOverlay: React.FC = () => {
       );
       const unlistenHide = await listen("hide-overlay", () => {
         orbInput.current.latest = null;
+        clearTimeout(pillExpiry);
         visible = false;
         listening = false;
         ready = false;
@@ -241,7 +245,11 @@ const RecordingOverlay: React.FC = () => {
           180,
         );
       });
-      const updatePill = (payload: number[]) => {
+      const updatePill = (payload: number[], age = 0) => {
+        clearTimeout(pillExpiry);
+        if (payload.some((level) => level > 0)) {
+          pillExpiry = window.setTimeout(settle, LEVEL_TIMEOUT_MS - age);
+        }
         if (updateTargets(payload, targets)) schedule();
       };
       const unlistenReady = await listen("recording-ready", () => {
@@ -252,8 +260,8 @@ const RecordingOverlay: React.FC = () => {
         const early = orbInput.current.latest;
         if (early && designRef.current === "pill") {
           orbInput.current.latest = null;
-          if (performance.now() - early.at <= LEVEL_TIMEOUT_MS)
-            updatePill(early.bands);
+          const age = performance.now() - early.at;
+          if (age <= LEVEL_TIMEOUT_MS) updatePill(early.bands, age);
         }
       });
       const unlistenLevel = await listen<number[]>(
@@ -317,6 +325,7 @@ const RecordingOverlay: React.FC = () => {
       else cleanup = unlisten;
     });
     return () => {
+      clearTimeout(pillExpiry);
       disposed = true;
       stop();
       cleanup?.();
