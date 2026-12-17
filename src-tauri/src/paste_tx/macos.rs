@@ -1,10 +1,11 @@
 //! macOS reliable paste.
 //!
-//! Publishes the transcript with `declareTypes:owner:`, which puts a *promise*
+//! With a nonempty clipboard the user wants to keep, insert text directly.
+//! Otherwise publish the transcript with `declareTypes:owner:`, which puts a *promise*
 //! on the general pasteboard instead of data. When any consumer actually
 //! requests the text, AppKit calls `pasteboard:provideDataForType:` on our
 //! owner object — that callback is the read receipt. The previous clipboard is
-//! restored once receipts go quiet (see `paste_tx::evaluate`), guarded by the
+//! left empty once receipts go quiet (see `paste_tx::evaluate`), guarded by the
 //! pasteboard `changeCount` so we never clobber a newer user copy.
 //!
 //! Threading: publishing and chord injection happen on the calling (main)
@@ -24,7 +25,6 @@ use objc2_foundation::{NSArray, NSInteger, NSObject, NSString};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
-use super::snapshot::Snapshot;
 use super::{evaluate, send_chord, TxState, WaitDecision};
 use crate::settings::{ClipboardHandling, PasteMethod};
 
@@ -94,7 +94,6 @@ impl HandyPasteProvider {
 
 struct MacPending {
     state: Arc<Mutex<TxState>>,
-    original: Snapshot,
     change_count: NSInteger,
     provider: Option<Retained<HandyPasteProvider>>,
     /// ClipboardHandling::CopyToClipboard — instead of restoring, settle by
@@ -107,7 +106,7 @@ struct MacPending {
 }
 
 /// The transaction currently holding the clipboard, if any. A new paste
-/// settles it before snapshotting (see `flush_pending`).
+/// settles it before the next insertion (see `flush_pending`).
 static PENDING: Mutex<Option<Arc<Mutex<MacPending>>>> = Mutex::new(None);
 
 /// Restore at most once on the main thread. A pasteboard read cannot
@@ -133,11 +132,7 @@ fn settle(pending: &Arc<Mutex<MacPending>>, app_handle: &AppHandle) {
         let _ = app_handle.clipboard().write_text(&p.transcript);
         info!("[reliable-paste] left transcript on clipboard as plain text");
     } else {
-        if p.original
-            .restore(&NSPasteboard::generalPasteboard(), p.change_count)
-        {
-            info!("[reliable-paste] restored previous clipboard");
-        }
+        clear_if_owned(&NSPasteboard::generalPasteboard(), p.change_count);
     }
 
     // Release the owner; any outstanding promise dies with the pasteboard
@@ -145,8 +140,20 @@ fn settle(pending: &Arc<Mutex<MacPending>>, app_handle: &AppHandle) {
     p.provider = None;
 }
 
-/// If a previous transaction is still holding the clipboard, settle it now so
-/// the caller's snapshot captures the user's original clipboard content.
+/// Only an initially empty pasteboard can require clearing. Never read or
+/// republish another app's clipboard data, including promised representations.
+fn clear_if_owned(board: &NSPasteboard, expected: NSInteger) {
+    if board.changeCount() == expected {
+        board.clearContents();
+    }
+}
+
+fn needs_direct_input(board: &NSPasteboard, handling: ClipboardHandling) -> bool {
+    handling == ClipboardHandling::DontModify
+        && !board.types().is_some_and(|types| types.is_empty())
+}
+
+/// Finish any previous transaction before choosing the next insertion method.
 fn flush_pending(app_handle: &AppHandle) {
     let previous = match PENDING.lock() {
         Ok(mut slot) => slot.take(),
@@ -224,13 +231,18 @@ pub(super) fn run(
     enigo: &mut enigo::Enigo,
     clipboard_handling: ClipboardHandling,
 ) -> Result<(), String> {
-    // Settle any previous transaction first so the snapshot below captures the
-    // user's original clipboard, not the previous transcript.
     flush_pending(app_handle);
-
     let pasteboard = NSPasteboard::generalPasteboard();
     let before = pasteboard.changeCount();
-    let original = Snapshot::read(&pasteboard);
+    if needs_direct_input(&pasteboard, clipboard_handling) {
+        // A clipboard manager may read before a busy target processes Cmd+V.
+        // Replacing the promise with saved data could paste that data instead.
+        // Avoid synthesizing Tab, Return or other control keys as text.
+        if text.chars().any(char::is_control) {
+            return Err("Cannot insert control characters while preserving the clipboard".into());
+        }
+        return crate::input::paste_text_direct(enigo, text);
+    }
 
     let state = Arc::new(Mutex::new(TxState::new()));
     let provider = HandyPasteProvider::new(state.clone(), text.to_string());
@@ -242,7 +254,7 @@ pub(super) fn run(
     let types = NSArray::from_retained_slice(&types);
 
     if before != pasteboard.changeCount() {
-        return Err("Clipboard changed during snapshot".into());
+        return Err("Clipboard changed before paste".into());
     }
     // declareTypes:owner: clears the pasteboard and puts our promise on it;
     // the return value is the new changeCount.
@@ -279,7 +291,6 @@ pub(super) fn run(
 
     let pending = Arc::new(Mutex::new(MacPending {
         state,
-        original,
         change_count,
         provider: Some(provider),
         preserve_transcript: clipboard_handling == ClipboardHandling::CopyToClipboard,
@@ -311,7 +322,21 @@ mod tests {
             let kind = NSString::from_str("public.utf8-plain-text");
             board.clearContents();
             board.setString_forType(&NSString::from_str("original"), &kind);
-            let original = Snapshot::read(&board);
+            let html = NSString::from_str("public.html");
+            board.setString_forType(&NSString::from_str("<b>original</b>"), &html);
+            let before = board.changeCount();
+            assert!(needs_direct_input(&board, ClipboardHandling::DontModify));
+            assert!(!needs_direct_input(
+                &board,
+                ClipboardHandling::CopyToClipboard
+            ));
+            assert_eq!(board.changeCount(), before);
+            assert_eq!(
+                board.stringForType(&html).unwrap().to_string(),
+                "<b>original</b>"
+            );
+            board.clearContents();
+            assert!(!needs_direct_input(&board, ClipboardHandling::DontModify));
             let state = Arc::new(Mutex::new(TxState::new()));
             let provider = HandyPasteProvider::new(state.clone(), "Paste ✓".into());
             let types = NSArray::from_retained_slice(&[kind.clone()]);
@@ -320,8 +345,13 @@ mod tests {
             state.lock().unwrap().injected_at = Some(Instant::now());
             assert_eq!(board.stringForType(&kind).unwrap().to_string(), "Paste ✓");
             assert!(state.lock().unwrap().any_receipt_after_injection());
-            assert!(original.restore(&board, count));
-            assert_eq!(board.stringForType(&kind).unwrap().to_string(), "original");
+            clear_if_owned(&board, count);
+            assert!(board.stringForType(&kind).is_none());
+            let stale = board.changeCount();
+            board.clearContents();
+            board.setString_forType(&NSString::from_str("new copy"), &kind);
+            clear_if_owned(&board, stale);
+            assert_eq!(board.stringForType(&kind).unwrap().to_string(), "new copy");
         });
     }
 }

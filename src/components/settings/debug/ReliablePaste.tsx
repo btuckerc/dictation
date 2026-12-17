@@ -28,7 +28,11 @@ export const ReliablePasteToggle: React.FC<ReliablePasteToggleProps> = ({
       onChange={(enabled) => updateSetting("reliable_paste", enabled)}
       isUpdating={isUpdating("reliable_paste")}
       label={t("settings.debug.reliablePaste.title")}
-      description={t("settings.debug.reliablePaste.description")}
+      description={t(
+        osType === "macos"
+          ? "settings.debug.reliablePaste.macDescription"
+          : "settings.debug.reliablePaste.description",
+      )}
       descriptionMode={descriptionMode}
       grouped={grouped}
     />

@@ -135,6 +135,13 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
     // Skip eager loading if unload is set to "Immediately" — the model
     // will be loaded on-demand during the next transcription.
     if unload_timeout == ModelUnloadTimeout::Immediately {
+        // A model may still be warm from a previous retention setting.
+        // Clear it under the loading guard so the next session loads the selection.
+        if transcription_manager.is_model_loaded() {
+            transcription_manager
+                .unload_model()
+                .map_err(|e| e.to_string())?;
+        }
         // Notify frontend — load_model won't be called so no events
         // would otherwise be emitted.
         let _ = app.emit(

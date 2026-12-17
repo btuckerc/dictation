@@ -806,7 +806,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             )?;
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
-            // A macOS snapshot failure can mean a newer copy arrived.
+            // A macOS setup failure can mean a newer copy arrived.
             // Retrying via fixed delays would overwrite that copy.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if settings.reliable_paste {
