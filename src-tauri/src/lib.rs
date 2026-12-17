@@ -338,6 +338,31 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Create the recording overlay window (hidden by default)
     utils::create_recording_overlay(app_handle);
+
+    // Warm the local Fast preset only for users who retain it between
+    // sessions. Preloading VAD creates the processor without opening the mic.
+    #[cfg(target_os = "macos")]
+    if settings.onboarding_completed
+        && settings.selected_model == dictation::FAST_MODEL
+        && matches!(
+            settings.model_unload_timeout,
+            settings::ModelUnloadTimeout::Min15
+                | settings::ModelUnloadTimeout::Hour1
+                | settings::ModelUnloadTimeout::Never
+        )
+        && model_manager
+            .get_model_info(&settings.selected_model)
+            .is_some_and(|m| m.is_downloaded)
+    {
+        transcription_manager.initiate_model_load();
+        if settings.vad_enabled {
+            std::thread::spawn(move || {
+                if let Err(err) = recording_manager.preload_vad() {
+                    log::debug!("VAD warmup deferred: {err}");
+                }
+            });
+        }
+    }
 }
 
 #[tauri::command]
@@ -542,7 +567,7 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
             }
         }
         let t = Instant::now();
-        match tm.transcribe(samples.clone()) {
+        match tm.transcribe(&samples) {
             Ok(out) => text = out,
             Err(e) => {
                 eprintln!("error: transcribe failed: {}", e);
@@ -747,6 +772,7 @@ pub fn run(cli_args: CliArgs) {
             commands::history::toggle_history_entry_saved,
             commands::history::get_audio_file_path,
             commands::history::delete_history_entry,
+            commands::history::compare_history_accurate,
             commands::history::retry_history_entry_transcription,
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
@@ -1091,6 +1117,8 @@ pub fn run(cli_args: CliArgs) {
         }
         // Teardown transcribe.cpp before exit
         tauri::RunEvent::Exit => {
+            #[cfg(target_os = "macos")]
+            paste_tx::finish_on_exit(app);
             if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
                 let _ = tm.unload_model();
             }

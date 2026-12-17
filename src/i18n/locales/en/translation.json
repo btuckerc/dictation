@@ -318,6 +318,10 @@
       "title": "{{model}} Settings"
     },
     "overlay": {
+      "preview": "Preview",
+      "sample": "Simulated speech",
+      "pause": "Pause preview",
+      "play": "Play preview",
       "description": "The recording indicator: its look, how it moves while you speak, and where it sits on screen."
     },
     "general": {
@@ -689,6 +693,14 @@
       "delete": "Delete entry",
       "deleteError": "Failed to delete entry. Please try again.",
       "retranscribe": "Re-transcribe",
+      "compareAccurate": "Compare with Accurate (Whisper)",
+      "closeComparison": "Close comparison",
+      "needWhisper": "Download Accurate (Whisper) in General to compare this recording.",
+      "compareBusy": "Finish recording or comparing before starting another comparison.",
+      "comparing": "Transcribing locally with Whisper…",
+      "whisperResult": "Accurate · Whisper",
+      "copyAlternative": "Copy Whisper result",
+      "identical": "Whisper returned the same text.",
       "retranscribeError": "Failed to re-transcribe. Please try again.",
       "transcribing": "Transcribing...",
       "transcriptionFailed": "Transcription failed. You can re-transcribe using the retry icon.",
@@ -805,8 +817,8 @@
         "description": "Tap/hold modes: how long the shortcut must be held to count as a hold. In double-tap mode, recording starts after this delay; wait for the indicator before speaking."
       },
       "reliablePaste": {
-        "title": "Reliable Paste (Beta)",
-        "description": "Restore the clipboard only after the target app actually reads the transcription, instead of after a fixed delay. Intended to fix old clipboard content being pasted under system load. Requires a clipboard paste method; macOS and Windows only."
+        "title": "Reliable Paste",
+        "description": "Send the paste shortcut immediately and restore the clipboard after a read or timeout. Turn this off to use the fixed paste delays."
       },
       "recordingBuffer": {
         "title": "Extra Recording Buffer",

@@ -14,33 +14,19 @@ import type {
 } from "@/bindings";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
-import { OrbIndicator } from "./orb/OrbIndicator";
+import { LEVEL_TIMEOUT_MS } from "./orb/orbMotion";
+import { OrbIndicator, type OrbInput } from "./orb/OrbIndicator";
 
 type OverlayState = "recording" | "streaming" | "transcribing" | "processing";
 
-const WAVE_BARS = 13;
-const WAVE_INPUT_BINS = 16;
-// Solid 3px round strokes on a 6px pitch. Centres sit on whole pixels, so on
-// Retina every stroke edge lands on a device pixel and stays crisp.
-const WAVE_STROKE = 3;
-const WAVE_PITCH = 6;
-const WAVE_VIEW_WIDTH = (WAVE_BARS - 1) * WAVE_PITCH + WAVE_STROKE * 2;
-const WAVE_VIEW_HEIGHT = 22;
-const WAVE_CENTER = WAVE_VIEW_HEIGHT / 2;
-const RESTING_HEIGHT = 0.01; // Round caps alone draw the resting dot.
-const MAX_HEIGHT = WAVE_VIEW_HEIGHT - 2 - WAVE_STROKE; // 20px including caps.
-// Pitch reads outward from the center: voiced pitch and vowels in the middle,
-// consonants (s, sh, f) at the ends, alternating sides so both halves move.
-const WAVE_BAND_ORDER = [12, 10, 8, 6, 4, 2, 0, 1, 3, 5, 7, 9, 11];
-// Bell taper: loud speech forms a lens that echoes the capsule around it
-// (concentric shapes) instead of a flat-topped block. The ends keep over half
-// the center's reach so consonants register rather than being flattened.
-const WAVE_PROFILE = Array.from({ length: WAVE_BARS }, (_, i) => {
-  const middle = (WAVE_BARS - 1) / 2;
-  const offset = Math.abs(i - middle) / middle;
-  return 0.55 + 0.45 * Math.cos((offset * Math.PI) / 2) ** 1.6;
-});
-
+import {
+  PillWave,
+  WAVE_BARS,
+  WAVE_CENTER,
+  MAX_HEIGHT,
+  RESTING_HEIGHT,
+  updateTargets,
+} from "./PillWave";
 const RecordingOverlay: React.FC = () => {
   const { t } = useTranslation();
   const [isVisible, setIsVisible] = useState(false);
@@ -71,6 +57,7 @@ const RecordingOverlay: React.FC = () => {
   // Which "Parakeet" indicator to draw. Read once at startup and pushed by the
   // backend on change, so a show never paints a frame of the other design.
   const [design, setDesign] = useState<OverlayDesign>("pill");
+  const orbInput = useRef<OrbInput>({ latest: null });
   const designRef = useRef<OverlayDesign>("pill");
   // The orb's light: how it moves while speaking and which colours it uses.
   const [speech, setSpeech] = useState<OverlaySpeech>("ribbon");
@@ -202,6 +189,7 @@ const RecordingOverlay: React.FC = () => {
         "show-overlay",
         async ({ payload }) => {
           if (disposed) return;
+          orbInput.current.latest = null;
           visible = true;
           listening = payload === "recording" || payload === "streaming";
           if (listening) {
@@ -240,6 +228,7 @@ const RecordingOverlay: React.FC = () => {
         },
       );
       const unlistenHide = await listen("hide-overlay", () => {
+        orbInput.current.latest = null;
         visible = false;
         listening = false;
         ready = false;
@@ -252,50 +241,31 @@ const RecordingOverlay: React.FC = () => {
           180,
         );
       });
+      const updatePill = (payload: number[]) => {
+        if (updateTargets(payload, targets)) schedule();
+      };
       const unlistenReady = await listen("recording-ready", () => {
-        if (!visible || !listening) return;
+        if (disposed || !visible || !listening) return;
         ready = true;
         setElapsed(0);
         setCaptureReady(true);
+        const early = orbInput.current.latest;
+        if (early && designRef.current === "pill") {
+          orbInput.current.latest = null;
+          if (performance.now() - early.at <= LEVEL_TIMEOUT_MS)
+            updatePill(early.bands);
+        }
       });
       const unlistenLevel = await listen<number[]>(
         "mic-level",
         ({ payload }) => {
-          if (!visible || !listening || !ready || disposed) return;
-          // The orb consumes levels itself; skip the waveform's spring work.
-          if (designRef.current === "orb") return;
-          // The backend normalises every band against its own recent peak, so
-          // ordinary speech already spans 0-1 in each band. A third of each
-          // stroke follows overall loudness (the cluster breathes with the
-          // voice); the rest is that stroke's own band.
-          let peak = 0;
-          let power = 0;
-          for (let bin = 0; bin < WAVE_INPUT_BINS; bin++) {
-            const value = Math.max(0, Math.min(1, payload[bin] || 0));
-            peak = Math.max(peak, value);
-            power += value * value;
-          }
-          const envelope =
-            0.65 * peak + 0.35 * Math.sqrt(power / WAVE_INPUT_BINS);
-          let changed = false;
-          for (let i = 0; i < WAVE_BARS; i++) {
-            const band = WAVE_BAND_ORDER[i];
-            const start = (band * WAVE_INPUT_BINS) / WAVE_BARS;
-            const end = ((band + 1) * WAVE_INPUT_BINS) / WAVE_BARS;
-            let weighted = 0;
-            for (let bin = Math.floor(start); bin < Math.ceil(end); bin++) {
-              weighted +=
-                (payload[bin] || 0) *
-                (Math.min(end, bin + 1) - Math.max(start, bin));
-            }
-            const detail = Math.max(0, Math.min(1, weighted / (end - start)));
-            const level = (0.35 * envelope + 0.65 * detail) * WAVE_PROFILE[i];
-            const height =
-              RESTING_HEIGHT + level * (MAX_HEIGHT - RESTING_HEIGHT);
-            if (Math.abs(height - targets[i]) > 0.001) changed = true;
-            targets[i] = height;
-          }
-          if (changed) schedule();
+          if (!visible || !listening || disposed) return;
+          // A spectrum may arrive before the main-thread ready event.
+          // Keep only the newest sample and paint it once capture is ready.
+          if (!ready || designRef.current === "orb") {
+            orbInput.current.latest = { bands: payload, at: performance.now() };
+            if (ready) orbInput.current.schedule?.();
+          } else updatePill(payload);
         },
       );
       const unlistenStream = await events.streamTextEvent.listen(
@@ -308,7 +278,10 @@ const RecordingOverlay: React.FC = () => {
           listening = payload.phase === "listening";
           setPhase(payload.phase);
           if (payload.kind) setWorkKind(payload.kind);
-          if (!listening) settle();
+          if (!listening) {
+            orbInput.current.latest = null;
+            settle();
+          }
         },
       );
       try {
@@ -447,6 +420,7 @@ const RecordingOverlay: React.FC = () => {
           </div>
         )}
         <OrbIndicator
+          input={orbInput.current}
           visible={isVisible}
           listening={
             !working && (state === "recording" || state === "streaming")
@@ -468,29 +442,12 @@ const RecordingOverlay: React.FC = () => {
 
   // ---- Shared building blocks (one visual language for every overlay form) ----
   const waveform = (
-    <svg
-      className={`swave ${working ? "working" : captureReady ? "ready" : "arming"}`}
-      viewBox={`0 0 ${WAVE_VIEW_WIDTH} ${WAVE_VIEW_HEIGHT}`}
-      width={WAVE_VIEW_WIDTH}
-      height={WAVE_VIEW_HEIGHT}
-      aria-hidden="true"
-    >
-      {Array.from({ length: WAVE_BARS }, (_, i) => (
-        <line
-          key={i}
-          ref={(line) => {
-            linesRef.current[i] = line;
-          }}
-          x1={WAVE_STROKE + i * WAVE_PITCH}
-          x2={WAVE_STROKE + i * WAVE_PITCH}
-          y1={WAVE_CENTER - RESTING_HEIGHT / 2}
-          y2={WAVE_CENTER + RESTING_HEIGHT / 2}
-          style={{ animationDelay: `${i * 45}ms` }}
-        />
-      ))}
-    </svg>
+    <PillWave
+      linesRef={linesRef}
+      working={working}
+      captureReady={captureReady}
+    />
   );
-
   // The waveform is the recording indicator; no redundant dot or close control.
   // Cancellation stays on the configured global shortcut (Escape by default).
   const indicatorRow = (

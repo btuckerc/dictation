@@ -47,7 +47,9 @@ const shownState = {
   reducedMotion: false,
 };
 
-test("prism speech moves and brightens the filaments, then settles in a pause", () => {
+const height = (f: OrbFrame) => Math.max(...f.trace.map(Math.abs));
+
+test("Prism brightens and bends on speech, then settles in a pause", () => {
   const motion = new OrbMotion();
   motion.setSpeakingMode("prism", 0);
   motion.setState(shownState, 0);
@@ -58,28 +60,35 @@ test("prism speech moves and brightens the filaments, then settles in a pause", 
   for (; t < 600; t += 16) {
     if (t % 32 === 0) motion.setLevels(new Array(16).fill(0.7), t);
     const f = motion.step(16, t);
-    widest = Math.max(widest, f.lineAmp0, f.lineAmp1, f.lineAmp2);
+    widest = Math.max(widest, height(f));
     brightest = Math.max(brightest, f.radiance);
   }
   expect(widest).toBeGreaterThan(0.2);
   // Displacement stays inside the drop: the lens half-height is 1.
   expect(widest).toBeLessThan(0.5);
   expect(brightest).toBeGreaterThan(idle.radiance + 0.3);
-  expect(motion.current.linePhase0).not.toBe(idle.linePhase0);
-  for (; t < 1600; t += 16) {
+  const steady = motion.current.trace.slice();
+  // A sustained sound must not drive a repeating animation.
+  for (; t < 1450; t += 16) {
+    motion.setLevels(Array(16).fill(0.7), t);
+    motion.step(16, t);
+  }
+  steady.forEach((y, i) => expect(motion.current.trace[i]).toBeCloseTo(y, 3));
+  for (; t < 2450; t += 16) {
     if (t % 32 === 0) motion.setLevels(new Array(16).fill(0), t);
     motion.step(16, t);
   }
   const rest = motion.current;
-  expect(rest.lineAmp1).toBeLessThan(idle.lineAmp1 + 0.01);
+  expect(height(rest)).toBeLessThan(0.01);
   expect(rest.radiance).toBeLessThan(0.3);
   expect(rest.mouthMix).toBe(1);
 });
 
-test("reduced motion keeps the filaments still and draws no drop", () => {
+test("reduced motion meters speech without drift, bounce or a tug", () => {
   const motion = new OrbMotion();
   motion.setSpeakingMode("prism", 0);
   motion.setState({ ...shownState, reducedMotion: true }, 0);
+  const idle = { ...motion.step(16, 0) };
   motion.setPointer({
     pressed: true,
     pressX: 10,
@@ -90,13 +99,25 @@ test("reduced motion keeps the filaments still and draws no drop", () => {
   for (let t = 0; t < 600; t += 16) {
     if (t % 32 === 0) motion.setLevels(new Array(16).fill(0.8), t);
     const f = motion.step(16, t);
-    expect(f.lineAmp0 + f.lineAmp1 + f.lineAmp2).toBe(0);
+    expect(f.trace[0]).toBe(0);
+    expect(f.trace[64]).toBe(0);
+    expect(f.phase).toBe(idle.phase);
+    expect(f.motion).toBe(0);
     expect(f.dropR).toBe(0);
     expect(f.lean).toBe(0);
     expect(f.press).toBe(0);
   }
-  // Voice is still visible as light.
+  expect(height(motion.current)).toBeGreaterThan(0.25);
   expect(motion.current.radiance).toBeGreaterThan(0.3);
+  const pause = motion.step(200, 800);
+  expect(height(pause)).toBe(0);
+  expect(pause.energy).toBe(0);
+  expect(pause.amp).toBe(idle.amp);
+  motion.setState({ ...shownState, reducedMotion: true, working: true }, 810);
+  const work = motion.step(16, 826);
+  expect(work.think).toBe(1);
+  expect(height(work)).toBeGreaterThan(0.1);
+  expect(work.radiance).toBeGreaterThan(idle.radiance);
 });
 
 test("the tug resists harder the further it goes and never passes 12 pt", () => {
@@ -216,10 +237,106 @@ test("the body leans after the drop and settles like a bubble on release", () =>
 
   motion.setPointer({ ...held, pressed: false });
   let swing = 0;
-  for (; t < 1600; t += 16) swing = Math.min(swing, motion.step(16, t).lean);
+  for (; t < 2450; t += 16) swing = Math.min(swing, motion.step(16, t).lean);
   // One soft swing past rest, then still.
   expect(swing).toBeLessThan(0);
   expect(-swing).toBeLessThan(0.3 * peak);
   for (; t < 3000; t += 16) motion.step(16, t);
   expect(Math.abs(motion.current.lean)).toBeLessThan(0.002);
+});
+
+test("Prism responds on the first frame and separates syllables within 140 ms", () => {
+  const motion = new OrbMotion();
+  motion.setSpeakingMode("prism", 0);
+  motion.setState(shownState, 0);
+  const idle = height(motion.step(16, 0));
+  const loud = Array(16).fill(0.75);
+  motion.setLevels(loud, 16);
+  const onset = height(motion.step(16, 16));
+  for (let t = 32; t <= 320; t += 16) {
+    motion.setLevels(loud, t);
+    motion.step(16, t);
+  }
+  const peak = height(motion.current) - idle;
+  expect(peak).toBeGreaterThan(0.35);
+  expect(onset - idle).toBeGreaterThan(0.75 * peak);
+
+  motion.setLevels(Array(16).fill(0), 336);
+  for (let t = 336; t <= 464; t += 16) motion.step(16, t);
+  expect(height(motion.current) - idle).toBeLessThan(0.1 * peak);
+});
+
+test("reduced motion tracks frequency shifts and rests on the first silent packet", () => {
+  const motion = new OrbMotion();
+  motion.setSpeakingMode("prism", 0);
+  motion.setState({ ...shownState, reducedMotion: true }, 0);
+  const idle = { ...motion.step(16, 0) };
+  motion.setLevels(Array(16).fill(0).fill(1, 0, 4), 16);
+  const bass = motion.step(16, 16).trace.slice();
+  motion.setLevels(Array(16).fill(0).fill(1, 12), 32);
+  const treble = motion.step(16, 32).trace.slice();
+  expect(Math.abs(bass[14])).toBeGreaterThan(Math.abs(treble[14]));
+  expect(Math.abs(treble[54])).toBeGreaterThan(Math.abs(bass[54]));
+  motion.setLevels(Array(16).fill(0), 48);
+  const rest = motion.step(16, 48);
+  expect(height(rest)).toBe(0);
+  expect(rest.radiance).toBe(idle.radiance);
+});
+
+test("a change in low harmonics travels across Prism even at constant loudness", () => {
+  const motion = new OrbMotion();
+  motion.setSpeakingMode("prism", 0);
+  motion.setState(shownState, 0);
+  const low = Array(16).fill(0).fill(0.95, 0, 2);
+  const upper = Array(16).fill(0).fill(0.95, 2, 4);
+  const positions = new Set<number>();
+  for (let t = 0; t < 1520; t += 8) {
+    motion.setLevels(t < 1120 ? low : upper, t);
+    const f = motion.step(8, t);
+    if (t === 1112)
+      expect(Math.max(...f.fold.map(Math.abs))).toBeLessThan(0.001);
+    if (t < 1120) continue;
+    const trough = Math.min(...f.fold);
+    if (trough < -0.025)
+      positions.add(Math.floor((f.fold.indexOf(trough) * 3) / 65));
+  }
+  expect([...positions]).toEqual([2, 1, 0]);
+});
+
+test("Prism releases if meter packets stop and clears its contour between sessions", () => {
+  const motion = new OrbMotion();
+  motion.setSpeakingMode("prism", 0);
+  motion.setState(shownState, 0);
+  motion.setLevels(Array(16).fill(1), 0);
+  let peak = 0;
+  for (let t = 0; t <= 208; t += 16)
+    peak = Math.max(peak, height(motion.step(16, t)));
+  expect(peak).toBeGreaterThan(0.4);
+  expect(height(motion.current)).toBeLessThan(0.1 * peak);
+  motion.setState({ ...shownState, visible: false }, 210);
+  motion.setState(shownState, 220);
+  expect(motion.step(16, 236).fold.every((y) => y === 0)).toBe(true);
+});
+
+test("Prism breathes in pauses only, with a static Reduce Motion alternative", () => {
+  const motion = new OrbMotion();
+  motion.setSpeakingMode("prism", 0);
+  motion.setState(shownState, 0);
+  for (let t = 0; t <= 1200; t += 16) motion.step(16, t);
+  const idle = motion.current;
+  expect(idle.idleBreath).toBeGreaterThan(0.9);
+  expect(idle.idleDrift).toBeGreaterThan(0.5);
+  expect(height(idle)).toBe(0);
+  motion.setLevels(Array(16).fill(0.75), 1216);
+  const voice = motion.step(16, 1216);
+  expect(Math.abs(voice.idleBreath) + Math.abs(voice.idleDrift)).toBe(0);
+  expect(height(voice)).toBeGreaterThan(0.27);
+  motion.clearLevels();
+  for (let t = 1232; t <= 3600; t += 16) motion.step(16, t);
+  expect(motion.current.idleBreath).toBeLessThan(-0.9);
+  motion.setState({ ...shownState, reducedMotion: true }, 3600);
+  for (const t of [3616, 4800, 6000]) {
+    const still = motion.step(16, t);
+    expect(Math.abs(still.idleBreath) + Math.abs(still.idleDrift)).toBe(0);
+  }
 });

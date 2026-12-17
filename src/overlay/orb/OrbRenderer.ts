@@ -14,26 +14,16 @@ const UNIFORMS = [
   "uHigh",
   "uPhase",
   "uAmp",
-  "uBreath",
   "uHue",
-  "uDark",
-  "uSeed",
   "uStrand",
-  "uSun",
-  "uDrift",
   "uMouthMix",
-  "uMotion",
-  "uBend",
   "uRadiance",
+  "uIdle",
   "uPress",
   "uDrop",
   "uTug",
-  "uLineAmp",
-  "uLinePhase",
-  "uLineSplit",
-  "uLineHarmonic",
-  "uPxPerPt",
-  "uCorePx",
+  "uTrace",
+  "uFold",
 ] as const;
 type UniformName = (typeof UNIFORMS)[number];
 
@@ -157,7 +147,7 @@ export class OrbRenderer {
     this.palette = palette;
   }
 
-  draw(frame: OrbFrame, geometry: OrbGeometry, dark: boolean, seed: number) {
+  draw(frame: OrbFrame, geometry: OrbGeometry) {
     const gl = this.gl;
     const program = this.program;
     if (!gl || !program || gl.isContextLost()) return;
@@ -181,19 +171,12 @@ export class OrbRenderer {
     gl.uniform1f(u("uHigh"), frame.high);
     gl.uniform1f(u("uPhase"), frame.phase);
     gl.uniform1f(u("uAmp"), frame.amp);
-    gl.uniform1f(u("uBreath"), frame.breath);
-    // An accent palette only sways around its hue; the rainbow turns freely.
-    const span = this.palette.hueSpan;
-    gl.uniform1f(u("uHue"), span >= 1 ? frame.hue : span * Math.sin(frame.hue));
-    gl.uniform1f(u("uDark"), dark ? 1 : 0);
-    gl.uniform1f(u("uSeed"), seed);
+    // A small hue shift keeps the palette coherent during long transcriptions.
+    gl.uniform1f(u("uHue"), 0.1 * Math.sin(frame.hue));
     gl.uniform3fv(u("uStrand"), this.palette.strands);
-    gl.uniform3fv(u("uSun"), this.palette.sun);
-    gl.uniform1f(u("uDrift"), this.palette.drift);
     gl.uniform1f(u("uMouthMix"), frame.mouthMix);
-    gl.uniform1f(u("uMotion"), frame.motion);
-    gl.uniform2f(u("uBend"), frame.bend, frame.bendPhase);
     gl.uniform1f(u("uRadiance"), frame.radiance);
+    gl.uniform2f(u("uIdle"), frame.idleBreath, frame.idleDrift);
     gl.uniform1f(u("uPress"), frame.press);
     gl.uniform4f(
       u("uDrop"),
@@ -209,17 +192,8 @@ export class OrbRenderer {
       frame.lean,
       frame.dropStretch,
     );
-    gl.uniform3f(u("uLineAmp"), frame.lineAmp0, frame.lineAmp1, frame.lineAmp2);
-    gl.uniform3f(
-      u("uLinePhase"),
-      frame.linePhase0,
-      frame.linePhase1,
-      frame.linePhase2,
-    );
-    gl.uniform1f(u("uLineSplit"), frame.lineSplit);
-    gl.uniform1f(u("uLineHarmonic"), frame.lineHarmonic);
-    gl.uniform1f(u("uPxPerPt"), s);
-    gl.uniform1f(u("uCorePx"), 1.15 * s);
+    gl.uniform1fv(u("uTrace"), frame.trace);
+    gl.uniform1fv(u("uFold"), frame.fold);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -228,8 +202,7 @@ export class OrbRenderer {
     if (gl && !gl.isContextLost()) {
       if (this.buffer) gl.deleteBuffer(this.buffer);
       if (this.program) gl.deleteProgram(this.program);
-      // Release the GPU context now rather than waiting for GC.
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      // StrictMode can immediately reuse this canvas. Leave context lifetime to the browser.
     }
     this.gl = null;
     this.program = null;

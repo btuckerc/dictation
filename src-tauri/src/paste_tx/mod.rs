@@ -39,6 +39,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::finish_on_exit;
+#[cfg(target_os = "macos")]
+mod snapshot;
 #[cfg(target_os = "windows")]
 mod windows;
 

@@ -21,9 +21,10 @@ use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSInteger, NSObject, NSString};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
+use super::snapshot::Snapshot;
 use super::{evaluate, send_chord, TxState, WaitDecision};
 use crate::clipboard::send_return_key;
 use crate::input::EnigoState;
@@ -95,8 +96,7 @@ impl HandyPasteProvider {
 
 struct MacPending {
     state: Arc<Mutex<TxState>>,
-    saved_text: Option<String>,
-    saved_image: Option<tauri::image::Image<'static>>,
+    original: Snapshot,
     change_count: NSInteger,
     provider: Option<Retained<HandyPasteProvider>>,
     auto_submit: bool,
@@ -133,13 +133,18 @@ fn settle(
     p.settled = true;
 
     let (receipt_seen, ownership_lost) = match p.state.lock() {
-        Ok(st) => (st.any_receipt_after_injection(), st.ownership_lost),
+        Ok(st) => (
+            st.any_receipt_after_injection() && !st.injection_failed && !st.cancelled,
+            st.ownership_lost,
+        ),
         Err(_) => (false, true),
     };
 
+    let still_ours =
+        !ownership_lost && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
     // Auto-submit only once the target demonstrably read the transcript;
     // pressing Enter after an unconfirmed paste could submit stale content.
-    if p.auto_submit && receipt_seen {
+    if p.auto_submit && receipt_seen && still_ours {
         match enigo {
             Some(e) => {
                 let _ = send_return_key(e, p.auto_submit_key);
@@ -154,8 +159,6 @@ fn settle(
         }
     }
 
-    let still_ours =
-        !ownership_lost && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
     if !still_ours {
         info!("[reliable-paste] clipboard changed externally; leaving it untouched");
     } else if p.preserve_transcript {
@@ -165,15 +168,11 @@ fn settle(
         let _ = app_handle.clipboard().write_text(&p.transcript);
         info!("[reliable-paste] left transcript on clipboard as plain text");
     } else {
-        let clipboard = app_handle.clipboard();
-        if let Some(text) = &p.saved_text {
-            let _ = clipboard.write_text(text);
-        } else if let Some(image) = &p.saved_image {
-            let _ = clipboard.write_image(image);
-        } else {
-            let _ = clipboard.clear();
+        if p.original
+            .restore(&NSPasteboard::generalPasteboard(), p.change_count)
+        {
+            info!("[reliable-paste] restored previous clipboard");
         }
-        info!("[reliable-paste] restored previous clipboard");
     }
 
     // Release the owner; any outstanding promise dies with the pasteboard
@@ -266,20 +265,15 @@ pub(super) fn run(
     // user's original clipboard, not the previous transcript.
     flush_pending(app_handle, enigo);
 
-    let clipboard = app_handle.clipboard();
-    let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
-    // Only probe for an image when there is no text; reading an image decodes
-    // the full bitmap (mirrors the legacy path).
-    let saved_image = if saved_text.is_none() {
-        clipboard.read_image().ok().map(|image| image.to_owned())
-    } else {
-        None
-    };
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let before = pasteboard.changeCount();
+    let original = Snapshot::read(&pasteboard);
+    if before != pasteboard.changeCount() {
+        return Err("Clipboard changed during snapshot".into());
+    }
 
     let state = Arc::new(Mutex::new(TxState::new()));
     let provider = HandyPasteProvider::new(state.clone(), text.to_string());
-    let pasteboard = NSPasteboard::generalPasteboard();
-
     let mut types: Vec<Retained<NSString>> = Vec::with_capacity(1 + CONCEALMENT_TYPES.len());
     types.push(NSString::from_str("public.utf8-plain-text"));
     for t in CONCEALMENT_TYPES {
@@ -301,9 +295,13 @@ pub(super) fn run(
     if let Ok(mut st) = state.lock() {
         st.injected_at = Some(Instant::now());
     }
+    let started = Instant::now();
     match send_chord(app_handle, enigo, paste_method) {
         Ok(()) => {
-            info!("[reliable-paste] paste chord sent ({paste_method:?})");
+            info!(
+                "[reliable-paste] paste chord sent ({paste_method:?}) in {:?}",
+                started.elapsed()
+            );
         }
         Err(e) => {
             // Keep the transaction alive: the waiter restores the clipboard
@@ -312,13 +310,13 @@ pub(super) fn run(
                 st.injection_failed = true;
             }
             error!("[reliable-paste] failed to send paste chord: {e}");
+            let _ = app_handle.emit("paste-error", ());
         }
     }
 
     let pending = Arc::new(Mutex::new(MacPending {
         state,
-        saved_text,
-        saved_image,
+        original,
         change_count,
         provider: Some(provider),
         auto_submit,
@@ -333,4 +331,42 @@ pub(super) fn run(
     spawn_waiter(pending, app_handle.clone());
 
     Ok(())
+}
+
+/// A promised item cannot outlive the process. Restore while AppKit can
+/// still serve the promise, without submitting anything on shutdown.
+pub(crate) fn finish_on_exit(app: &AppHandle) {
+    let pending = PENDING.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(pending) = pending {
+        if let Ok(mut p) = pending.lock() {
+            p.auto_submit = false;
+        }
+        settle(&pending, app, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_paste_receipt_and_restore_on_private_board() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let kind = NSString::from_str("public.utf8-plain-text");
+            board.clearContents();
+            board.setString_forType(&NSString::from_str("original"), &kind);
+            let original = Snapshot::read(&board);
+            let state = Arc::new(Mutex::new(TxState::new()));
+            let provider = HandyPasteProvider::new(state.clone(), "Paste ✓".into());
+            let types = NSArray::from_retained_slice(&[kind.clone()]);
+            let count: NSInteger =
+                unsafe { msg_send![&*board, declareTypes: &*types, owner: &*provider] };
+            state.lock().unwrap().injected_at = Some(Instant::now());
+            assert_eq!(board.stringForType(&kind).unwrap().to_string(), "Paste ✓");
+            assert!(state.lock().unwrap().any_receipt_after_injection());
+            assert!(original.restore(&board, count));
+            assert_eq!(board.stringForType(&kind).unwrap().to_string(), "original");
+        });
+    }
 }

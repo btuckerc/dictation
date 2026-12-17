@@ -99,3 +99,23 @@ test("history shows and copies the final replacement output without AI cleanup",
     "2 people",
   );
 });
+
+test("Whisper comparisons can be copied without replacing the original", async ({
+  page,
+}) => {
+  const original = page.locator("#history-transcript-1");
+  const text = await original.textContent();
+  await page
+    .getByRole("button", { name: "Compare with Accurate (Whisper)" })
+    .first()
+    .click();
+  await expect(page.getByText("Use PostgreSQL.")).toBeVisible();
+  await page.getByRole("button", { name: "Copy Whisper result" }).click();
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-copied-text",
+    "Use PostgreSQL.",
+  );
+  await page.getByRole("button", { name: "Close comparison" }).click();
+  await expect(page.getByText("Use PostgreSQL.")).toHaveCount(0);
+  expect(await original.textContent()).toEqual(text);
+});

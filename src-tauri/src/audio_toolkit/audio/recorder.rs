@@ -753,7 +753,8 @@ impl CaptureProcessor {
             frame_duration,
         );
         const BUCKETS: usize = 16;
-        let target_window = (f64::from(in_sample_rate) / 30.0).round() as usize;
+        // Aim for ~21 ms of audio per spectrum (1024 samples at 48 kHz).
+        let target_window = (f64::from(in_sample_rate) / 48.0).round() as usize;
         let window_size = [256usize, 512, 1024, 2048]
             .into_iter()
             .min_by_key(|w| w.abs_diff(target_window))
@@ -847,10 +848,9 @@ impl CaptureProcessor {
             );
         });
 
-        if let Some(mut buckets) = self.visualizer.feed(raw) {
-            if vad_policy != VadPolicy::Disabled && self.vad.is_some() && !self.latest_vad_gate {
-                buckets.fill(0.0);
-            }
+        let speech =
+            vad_policy == VadPolicy::Disabled || self.vad.is_none() || self.latest_vad_gate;
+        if let Some(buckets) = self.visualizer.meter_levels(raw, speech) {
             if let Some(callback) = &self.level_cb {
                 callback(buckets);
             }

@@ -177,6 +177,10 @@ const settingUpdaters: {
   theme: (value) => commands.changeThemeSetting(value as string),
   experimental_enabled: (value) =>
     commands.changeExperimentalEnabledSetting(value as boolean),
+  model_unload_timeout: (value) =>
+    commands.setModelUnloadTimeout(
+      value as NonNullable<Settings["model_unload_timeout"]>,
+    ),
   lazy_stream_close: (value) =>
     commands.changeLazyStreamCloseSetting(value as boolean),
   show_overlay: (value) => commands.changeShowOverlaySetting(value as boolean),

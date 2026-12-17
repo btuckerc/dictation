@@ -1,3 +1,5 @@
+import { ModelUnloadTimeoutSetting } from "../../src/components/settings/ModelUnloadTimeout";
+import { OverlaySettings } from "../../src/components/settings/overlay/OverlaySettings";
 import { AccentColor } from "../../src/components/settings/AccentColor";
 import { applyAccent, DEFAULT_ACCENT } from "../../src/lib/utils/accent";
 import { SettingsGroup } from "../../src/components/ui/SettingsGroup";
@@ -17,6 +19,10 @@ import type { ModelInfo, AppSettings } from "../../src/bindings";
 
 const scenario = new URLSearchParams(location.search).get("scenario");
 mockIPC((command, args) => {
+  if (command === "set_model_unload_timeout") {
+    if (scenario === "retention-error") throw new Error("Save failed");
+    localStorage.setItem("retention", (args as { timeout: string }).timeout);
+  }
   if (command === "change_dictation_accent") {
     if (scenario === "accent-failure") throw new Error("Cannot save accent");
     localStorage.setItem("accent", (args as { color: string }).color);
@@ -45,6 +51,7 @@ await i18n.use(initReactI18next).init({
 useSettingsStore.setState({
   isLoading: false,
   settings: {
+    model_unload_timeout: localStorage.getItem("retention") || "min5",
     live_transcript: localStorage.getItem("live_transcript") !== "false",
     accent_color: localStorage.getItem("accent") || DEFAULT_ACCENT,
     custom_words: [],
@@ -68,7 +75,11 @@ useModelStore.setState({
 });
 applyAccent(localStorage.getItem("accent") || DEFAULT_ACCENT);
 createRoot(document.getElementById("root")!).render(
-  scenario?.startsWith("accent") ? (
+  scenario?.startsWith("retention") ? (
+    <ModelUnloadTimeoutSetting />
+  ) : scenario === "preview" ? (
+    <OverlaySettings />
+  ) : scenario?.startsWith("accent") ? (
     <SettingsGroup>
       <AccentColor />
     </SettingsGroup>

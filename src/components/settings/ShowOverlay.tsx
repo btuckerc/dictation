@@ -1,4 +1,5 @@
 import React from "react";
+import { OverlayPreview } from "./overlay/OverlayPreview";
 import { useTranslation } from "react-i18next";
 import { Dropdown } from "../ui/Dropdown";
 import { ToggleSwitch } from "../ui/ToggleSwitch";
@@ -193,6 +194,15 @@ export const ShowOverlay: React.FC<ShowOverlayProps> = React.memo(
               disabled={isUpdating("overlay_position")}
             />
           </SettingContainer>
+        )}
+        {shown && (
+          <OverlayPreview
+            design={selectedDesign}
+            position={selectedPosition}
+            speech={selectedSpeech}
+            color={selectedColor}
+            shape={selectedShape}
+          />
         )}
       </>
     );

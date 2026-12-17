@@ -89,12 +89,15 @@ fn find_best_match<'a>(
     let mut best_match: Option<&String> = None;
     let mut best_score = f64::MAX;
 
+    // Supported keys are ASCII. Compute candidate properties once per
+    // n-gram, and skip edit distance when even the best score cannot win.
+    let candidate_len = candidate.len();
+    let phonetic = supports_soundex(candidate);
     for custom_word_key in custom_word_match_keys {
         // Skip if lengths are too different (optimization + prevents over-matching)
         // Use percentage-based check: max 25% length difference (prevents n-grams from
         // matching significantly shorter custom words, e.g., "openaigpt" vs "openai")
-        let candidate_len = candidate.chars().count();
-        let custom_word_len = custom_word_key.key.chars().count();
+        let custom_word_len = custom_word_key.key.len();
         let len_diff = candidate_len.abs_diff(custom_word_len) as f64;
         let max_len = candidate_len.max(custom_word_len) as f64;
         let max_allowed_diff = (max_len * 0.25).max(2.0); // At least 2 chars difference allowed
@@ -102,6 +105,13 @@ fn find_best_match<'a>(
             continue;
         }
 
+        if candidate == custom_word_key.key && threshold > 0.0 {
+            return Some((&custom_words[custom_word_key.word_index], 0.0));
+        }
+        let minimum = (len_diff / max_len) * if phonetic { 0.3 } else { 1.0 };
+        if minimum >= threshold || minimum >= best_score {
+            continue;
+        }
         // Calculate Levenshtein distance (normalized by length)
         let levenshtein_dist = levenshtein(candidate, &custom_word_key.key);
         let levenshtein_score = if max_len > 0.0 {
@@ -112,7 +122,7 @@ fn find_best_match<'a>(
 
         // Soundex is an English/ASCII phonetic algorithm. Numeric terms can
         // still use edit distance, but must not receive a phonetic boost.
-        let phonetic_match = supports_soundex(candidate)
+        let phonetic_match = phonetic
             && supports_soundex(&custom_word_key.key)
             && soundex(candidate, &custom_word_key.key);
 

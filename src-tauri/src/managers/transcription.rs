@@ -313,7 +313,73 @@ pub struct TranscriptionManager {
     active_engine_lease: Arc<AtomicU64>,
 }
 
+fn whisper_vocabulary(words: &[String]) -> Option<RunExtension> {
+    (!words.is_empty()).then(|| {
+        RunExtension::Whisper(WhisperRunOptions {
+            initial_prompt: Some(words.join(", ")),
+            ..Default::default()
+        })
+    })
+}
+
 impl TranscriptionManager {
+    /// Decode a retained recording without replacing the live engine, changing
+    /// selection, invoking network cleanup, or writing over the original text.
+    pub fn compare_accurate(&self, audio: &[f32]) -> Result<String> {
+        static RETRY: Mutex<()> = Mutex::new(());
+        let _retry = RETRY.try_lock().map_err(|_| anyhow::anyhow!("busy"))?;
+        if self.is_streaming()
+            || self
+                .app_handle
+                .state::<Arc<AudioRecordingManager>>()
+                .is_recording()
+        {
+            anyhow::bail!("busy");
+        }
+        let id = crate::dictation::ACCURATE_MODEL;
+        let path = self
+            .model_manager
+            .get_model_path(id)
+            .map_err(|_| anyhow::anyhow!("missing"))?;
+        let settings = get_settings(&self.app_handle);
+        let accelerator = settings.transcribe_accelerator;
+        let device = resolve_gpu_device(accelerator, settings.transcribe_gpu_device.as_deref());
+        let backend = if device.is_some() {
+            Backend::Auto
+        } else {
+            select_transcribe_backend(accelerator)
+        };
+        let model = Model::load_with(&path, &ModelOptions { backend, device })?;
+        let caps = model.capabilities();
+        let plan = transcribe_cpp_run_plan(
+            settings.translate_to_english,
+            &effective_language_for_model(&settings, &self.model_manager, id),
+            &caps.languages,
+            caps.supports_translate,
+        );
+        let evidence = resolve_output_language_evidence(
+            &settings,
+            plan.language.as_deref(),
+            &caps.languages,
+            plan.target_language.as_deref() == Some("en"),
+        );
+        let options = RunOptions {
+            task: plan.task,
+            language: plan.language,
+            target_language: plan.target_language,
+            family: whisper_vocabulary(&settings.custom_words),
+            ..Default::default()
+        };
+        let result = model.session()?.run(audio, &options)?;
+        let output = with_model_detected_language(evidence, result.language);
+        let text =
+            post_process_transcription_text(result.text, &settings, true, &output, &caps.languages);
+        if text.trim().is_empty() {
+            anyhow::bail!("empty");
+        }
+        Ok(text)
+    }
+
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
         let manager = Self {
             engine: Arc::new(Mutex::new(None)),
@@ -1181,6 +1247,10 @@ impl TranscriptionManager {
             &finalized.supported_languages,
         );
 
+        // Empty output is retried on the same engine by the batch path.
+        if filtered.trim().is_empty() {
+            return Ok(None);
+        }
         self.maybe_unload_immediately("streaming transcription");
         Ok(Some(filtered))
     }
@@ -1210,7 +1280,7 @@ impl TranscriptionManager {
         .emit(&self.app_handle);
     }
 
-    pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
+    pub fn transcribe(&self, audio: &[f32]) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("DICTATION_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
             return Err(anyhow::anyhow!(
@@ -1344,13 +1414,10 @@ impl TranscriptionManager {
                         // whisper run extension to a non-whisper arch is rejected
                         // with INVALID_ARG, so skip it there and let the fuzzy
                         // post-correction handle custom words instead.
-                        let family = if settings.custom_words.is_empty() || !model_is_whisper {
-                            None
+                        let family = if model_is_whisper {
+                            whisper_vocabulary(&settings.custom_words)
                         } else {
-                            Some(RunExtension::Whisper(WhisperRunOptions {
-                                initial_prompt: Some(settings.custom_words.join(", ")),
-                                ..Default::default()
-                            }))
+                            None
                         };
 
                         let run_plan = transcribe_cpp_run_plan(
@@ -1378,7 +1445,7 @@ impl TranscriptionManager {
                         );
 
                         session
-                            .run(&audio, &run_options)
+                            .run(audio, &run_options)
                             .map(|t| {
                                 // Whisper's audio-based LID (auto mode only;
                                 // `None` when a language hint was passed).
@@ -1395,16 +1462,16 @@ impl TranscriptionManager {
                             ..Default::default()
                         };
                         parakeet_engine
-                            .transcribe_with(&audio, &params)
+                            .transcribe_with(audio, &params)
                             .map(|r| r.text)
                             .map_err(|e| anyhow::anyhow!("Parakeet transcription failed: {}", e))
                     }
                     LoadedEngine::Moonshine(moonshine_engine) => moonshine_engine
-                        .transcribe(&audio, &TranscribeOptions::default())
+                        .transcribe(audio, &TranscribeOptions::default())
                         .map(|r| r.text)
                         .map_err(|e| anyhow::anyhow!("Moonshine transcription failed: {}", e)),
                     LoadedEngine::MoonshineStreaming(streaming_engine) => streaming_engine
-                        .transcribe(&audio, &TranscribeOptions::default())
+                        .transcribe(audio, &TranscribeOptions::default())
                         .map(|r| r.text)
                         .map_err(|e| {
                             anyhow::anyhow!("Moonshine streaming transcription failed: {}", e)
@@ -1424,12 +1491,12 @@ impl TranscriptionManager {
                             use_itn: Some(true),
                         };
                         sense_voice_engine
-                            .transcribe_with(&audio, &params)
+                            .transcribe_with(audio, &params)
                             .map(|r| r.text)
                             .map_err(|e| anyhow::anyhow!("SenseVoice transcription failed: {}", e))
                     }
                     LoadedEngine::GigaAM(gigaam_engine) => gigaam_engine
-                        .transcribe(&audio, &TranscribeOptions::default())
+                        .transcribe(audio, &TranscribeOptions::default())
                         .map(|r| r.text)
                         .map_err(|e| anyhow::anyhow!("GigaAM transcription failed: {}", e)),
                     LoadedEngine::Canary(canary_engine) => {
@@ -1446,7 +1513,7 @@ impl TranscriptionManager {
                             ..Default::default()
                         };
                         canary_engine
-                            .transcribe(&audio, &options)
+                            .transcribe(audio, &options)
                             .map(|r| r.text)
                             .map_err(|e| anyhow::anyhow!("Canary transcription failed: {}", e))
                     }
@@ -1462,7 +1529,7 @@ impl TranscriptionManager {
                             ..Default::default()
                         };
                         cohere_engine
-                            .transcribe(&audio, &options)
+                            .transcribe(audio, &options)
                             .map(|r| r.text)
                             .map_err(|e| anyhow::anyhow!("Cohere transcription failed: {}", e))
                     }

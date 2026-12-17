@@ -761,11 +761,27 @@ impl ShortcutAction for TranscribeAction {
                     let sample_count = samples.len();
                     let file_name = format!("dictation-{}.wav", chrono::Utc::now().timestamp());
                     let wav_path = hm.recordings_dir().join(&file_name);
-                    let wav_path_for_verify = wav_path.clone();
-                    let samples_for_wav = samples.clone();
+                    let samples = Arc::new(samples);
+                    let samples_for_wav = Arc::clone(&samples);
                     let wav_handle = tauri::async_runtime::spawn_blocking(move || {
-                        crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
+                        crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)?;
+                        crate::audio_toolkit::verify_wav_file(&wav_path, sample_count)
                     });
+                    // Only history depends on the file. Keep its write ordered
+                    // within FinishGuard, without gating paste on disk latency.
+                    let wav_saved = async move {
+                        match wav_handle.await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(err)) => {
+                                error!("WAV save or verification failed: {err}");
+                                false
+                            }
+                            Err(err) => {
+                                error!("WAV save task failed: {err}");
+                                false
+                            }
+                        }
+                    };
 
                     // Transcribe concurrently with WAV save. If a live stream was
                     // running, finalize it and use its text (all audio was already
@@ -779,32 +795,8 @@ impl ShortcutAction for TranscribeAction {
                         // surfaced instead — the worker may still hold the engine,
                         // so a batch fallback would contend with it.
                         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
-                        Ok(_) => tm.transcribe(samples),
+                        Ok(_) => tm.transcribe(&samples),
                         Err(err) => Err(err),
-                    };
-
-                    // Await WAV save and verify
-                    let wav_saved = match wav_handle.await {
-                        Ok(Ok(())) => {
-                            match crate::audio_toolkit::verify_wav_file(
-                                &wav_path_for_verify,
-                                sample_count,
-                            ) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    error!("WAV verification failed: {}", e);
-                                    false
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            error!("Failed to save WAV file: {}", e);
-                            false
-                        }
-                        Err(e) => {
-                            error!("WAV save task panicked: {}", e);
-                            false
-                        }
                     };
 
                     if rm.was_cancelled_since(cancel_generation) {
@@ -852,8 +844,8 @@ impl ShortcutAction for TranscribeAction {
                             // paste has been handed to the main thread: the SQLite
                             // write and retention cleanup then overlap the paste
                             // instead of delaying it.
-                            let save_history = move || {
-                                if !wav_saved {
+                            let save_history = async move {
+                                if !wav_saved.await {
                                     return;
                                 }
                                 if let Err(err) = hm.save_entry(
@@ -868,7 +860,7 @@ impl ShortcutAction for TranscribeAction {
                             };
 
                             if processed.final_text.is_empty() {
-                                save_history();
+                                save_history.await;
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
                             } else {
@@ -900,7 +892,7 @@ impl ShortcutAction for TranscribeAction {
                                     set_tray_state(&ah_clone, TrayIconState::Idle);
                                     let _ = paste_done_tx.send(());
                                 });
-                                save_history();
+                                save_history.await;
                                 if let Err(e) = paste_scheduled {
                                     error!("Failed to run paste on main thread: {:?}", e);
                                     utils::hide_recording_overlay(&ah);
@@ -928,7 +920,7 @@ impl ShortcutAction for TranscribeAction {
                             // message is also in dictation.log via the line above.
                             let _ = ah.emit("transcription-error", err.to_string());
                             // Save entry with empty text so user can retry
-                            if wav_saved {
+                            if wav_saved.await {
                                 if let Err(save_err) = hm.save_entry(
                                     file_name,
                                     String::new(),

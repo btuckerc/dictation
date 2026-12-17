@@ -84,7 +84,7 @@ pub async fn retry_history_entry_transcription(
     transcription_manager.initiate_model_load();
 
     let tm = Arc::clone(&transcription_manager);
-    let transcription = tauri::async_runtime::spawn_blocking(move || tm.transcribe(samples))
+    let transcription = tauri::async_runtime::spawn_blocking(move || tm.transcribe(&samples))
         .await
         .map_err(|e| format!("Transcription task panicked: {}", e))?
         .map_err(|e| e.to_string())?;
@@ -151,4 +151,30 @@ pub async fn update_recording_retention_period(
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+/// Return a local alternative for review. Audio comes only from a retained entry.
+#[tauri::command]
+#[specta::specta]
+pub async fn compare_history_accurate(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    transcription_manager: State<'_, Arc<TranscriptionManager>>,
+    id: i64,
+) -> Result<String, String> {
+    let entry = history_manager
+        .get_entry_by_id(id)
+        .await
+        .map_err(|_| "history")?
+        .ok_or("history")?;
+    let path = history_manager.get_audio_file_path(&entry.file_name);
+    let tm = Arc::clone(&transcription_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        let samples = crate::audio_toolkit::read_wav_samples(&path).map_err(|_| "audio")?;
+        if samples.is_empty() {
+            return Err("audio".to_string());
+        }
+        tm.compare_accurate(&samples).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "failed")?
 }

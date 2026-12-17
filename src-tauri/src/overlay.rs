@@ -5,7 +5,7 @@ use crate::settings::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -87,7 +87,7 @@ fn overlay_dimensions(state: &str, design: OverlayDesign) -> (f64, f64) {
 }
 
 static LAST_MIC_LEVEL_EMIT: AtomicU64 = AtomicU64::new(0);
-const EMIT_THROTTLE_MS: u64 = 33; // ~30 FPS
+const EMIT_THROTTLE_MS: u64 = 19; // allow 1024 samples at 48 kHz with jitter
 
 #[cfg(target_os = "macos")]
 const OVERLAY_TOP_OFFSET: f64 = 46.0;
@@ -623,6 +623,9 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 }
 
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+    if matches!(state, "recording" | "streaming") {
+        LAST_MIC_LEVEL_EMIT.store(0, Ordering::Relaxed);
+    }
     // Whether the overlay shows at all is governed by show_overlay; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
@@ -997,19 +1000,23 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
         return;
     }
 
-    // Throttle to ~30 FPS. Even with the overlay enabled, the raw audio
-    // callback fires far faster than the UI needs; capping emission rate
-    // cuts the per-frame `eval_script`/IPC volume that drives the wry
-    // memory growth in issue #1279 (upstream tauri-apps/wry#1489).
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    // Zero marks silence. Forward the first zero to settle the meter,
+    // then save WebKit IPC during pauses. Never throttle the next onset.
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
     let last = LAST_MIC_LEVEL_EMIT.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < EMIT_THROTTLE_MS {
-        return;
+    let silent = levels.iter().all(|level| *level == 0.0);
+    if silent {
+        if last == 0 {
+            return;
+        }
+        LAST_MIC_LEVEL_EMIT.store(0, Ordering::Relaxed);
+    } else {
+        if last != 0 && now.saturating_sub(last) < EMIT_THROTTLE_MS {
+            return;
+        }
+        LAST_MIC_LEVEL_EMIT.store(now, Ordering::Relaxed);
     }
-    LAST_MIC_LEVEL_EMIT.store(now, Ordering::Relaxed);
 
     // Target only the overlay window. In Tauri 2 both `AppHandle::emit`
     // and `WebviewWindow::emit` broadcast to all webviews; Tauri's

@@ -4,12 +4,14 @@ import { commands } from "@/bindings";
 import type { OverlayColor, OverlayShape, OverlaySpeech } from "@/bindings";
 import { getStoredAccent, validAccent } from "@/lib/utils/accent";
 import {
+  LEVEL_TIMEOUT_MS,
   ORB_SHAPES,
   OrbMotion,
   type OrbPointerInput,
   type OrbShape,
   type OrbStateInput,
 } from "./orbMotion";
+import { drawFallback } from "./orbFallback";
 import { orbPalette } from "./orbPalette";
 import { OrbRenderer, type OrbGeometry } from "./OrbRenderer";
 
@@ -33,7 +35,14 @@ const GEOMETRY: Record<OrbShape, OrbGeometry> = {
 const ACTIVE_FRAME_MS = 1000 / 60 - 1;
 const WORKING_FRAME_MS = 1000 / 30 - 1;
 
+export interface OrbInput {
+  latest: { bands: number[]; at: number } | null;
+  schedule?: () => void;
+}
+
 interface OrbIndicatorProps {
+  paused?: boolean;
+  input: OrbInput;
   visible: boolean;
   listening: boolean;
   ready: boolean;
@@ -52,6 +61,8 @@ interface OrbIndicatorProps {
  * no frame loop while the overlay is hidden (WebKit leak guard, #1279).
  */
 export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
+  input,
+  paused = false,
   visible,
   listening,
   ready,
@@ -62,7 +73,9 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
   color,
   shape,
 }) => {
+  const pausedRef = useRef(paused);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const backupRef = useRef<HTMLCanvasElement>(null);
   const [fallback, setFallback] = useState(false);
   const stateRef = useRef<OrbStateInput>({
     visible: false,
@@ -77,7 +90,7 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
   const [accent, setAccent] = useState(getStoredAccent);
   const controlRef = useRef<{
     motion: OrbMotion;
-    renderer: OrbRenderer;
+    setPalette: (palette: ReturnType<typeof orbPalette>) => void;
     schedule: () => void;
     releasePointer: () => void;
   } | null>(null);
@@ -86,19 +99,21 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const renderer = new OrbRenderer(canvas);
-    if (!renderer.init()) {
-      setFallback(true);
-      return;
-    }
+    let gpu = renderer.init();
+    setFallback(!gpu);
+    let palette = orbPalette("rainbow", "");
+    const setPalette = (next: typeof palette) => {
+      palette = next;
+      renderer.setPalette(next);
+    };
     const motion = new OrbMotion();
     motion.setSpeakingMode(speechRef.current, performance.now());
     motion.setShape(shapeRef.current);
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const dark = window.matchMedia("(prefers-color-scheme: dark)");
     let frame: number | undefined;
     let lastStep = 0;
     let lastDraw = 0;
-    let lost = false;
+    let expiry: number | undefined;
     let disposed = false;
     // Press and pull come from the pointer; overlay.rs only lets the pointer
     // into the window over the blob.
@@ -121,54 +136,68 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
       const dt = lastStep ? now - lastStep : 16;
       lastStep = now;
       const uniforms = motion.step(dt, now);
-      renderer.draw(
-        uniforms,
-        GEOMETRY[shapeRef.current],
-        dark.matches,
-        (now % 1000) / 7,
-      );
+      if (!gpu) {
+        const ctx = backupRef.current?.getContext("2d");
+        if (ctx) drawFallback(ctx, uniforms, palette);
+      } else {
+        renderer.draw(uniforms, GEOMETRY[shapeRef.current]);
+      }
       lastDraw = now;
     };
     const tick = (now: number) => {
       frame = undefined;
-      if (disposed || lost) return;
+      if (disposed) return;
       if (motion.gone) {
         renderer.clear();
         lastStep = 0;
         return;
       }
-      const budget = stateRef.current.working
-        ? WORKING_FRAME_MS
-        : ACTIVE_FRAME_MS;
-      if (now - lastDraw >= budget) render(now);
+      const state = stateRef.current;
+      const sample =
+        state.visible && state.ready && listeningRef.current
+          ? input.latest
+          : null;
+      if (sample) {
+        input.latest = null;
+        motion.setLevels(sample.bands, sample.at);
+        if (state.reducedMotion && !pausedRef.current) {
+          window.clearTimeout(expiry);
+          expiry = window.setTimeout(schedule, LEVEL_TIMEOUT_MS + 25);
+        }
+      }
+      const budget = state.working ? WORKING_FRAME_MS : ACTIVE_FRAME_MS;
+      if (
+        sample ||
+        pausedRef.current ||
+        state.reducedMotion ||
+        now - lastDraw >= budget
+      )
+        render(now);
       // Reduced motion draws only on change; there is no ambient animation.
-      if (!stateRef.current.reducedMotion) frame = requestAnimationFrame(tick);
+      if (!pausedRef.current && !stateRef.current.reducedMotion)
+        frame = requestAnimationFrame(tick);
     };
     const schedule = () => {
-      if (disposed || lost || frame !== undefined) return;
-      if (stateRef.current.reducedMotion) lastDraw = 0;
+      if (disposed || frame !== undefined) return;
       frame = requestAnimationFrame(tick);
     };
     const onReducedChange = () => {
       stateRef.current = {
         ...stateRef.current,
-        reducedMotion: reduced.matches,
+        reducedMotion: pausedRef.current || reduced.matches,
       };
       motion.setState(stateRef.current, performance.now());
       schedule();
     };
     const onLost = (event: Event) => {
       event.preventDefault();
-      lost = true;
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      frame = undefined;
+      gpu = false;
+      setFallback(true);
+      schedule();
     };
     const onRestored = () => {
-      lost = false;
-      if (!renderer.build()) {
-        setFallback(true);
-        return;
-      }
+      gpu = renderer.build();
+      setFallback(!gpu);
       resize();
       schedule();
     };
@@ -184,22 +213,11 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
       schedule();
     };
     reduced.addEventListener("change", onReducedChange);
-    dark.addEventListener("change", schedule);
     dprQuery.addEventListener("change", onDpr);
     canvas.addEventListener("webglcontextlost", onLost);
     canvas.addEventListener("webglcontextrestored", onRestored);
 
-    let unlisten: (() => void) | undefined;
-    void listen<number[]>("mic-level", ({ payload }) => {
-      const state = stateRef.current;
-      if (disposed || !state.visible || !state.ready || !listeningRef.current)
-        return;
-      motion.setLevels(payload, performance.now());
-      if (state.reducedMotion) schedule();
-    }).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
+    input.schedule = schedule;
     let unlistenAccent: (() => void) | undefined;
     void listen<string>("accent-changed", ({ payload }) => {
       if (!disposed && validAccent(payload)) setAccent(payload.toLowerCase());
@@ -253,12 +271,13 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
       hold = null;
       pushPointer({ pressed: false, pullX: 0, pullY: 0 });
     };
-    controlRef.current = { motion, renderer, schedule, releasePointer };
+    controlRef.current = { motion, setPalette, schedule, releasePointer };
 
     return () => {
       disposed = true;
+      window.clearTimeout(expiry);
       if (frame !== undefined) cancelAnimationFrame(frame);
-      unlisten?.();
+      input.schedule = undefined;
       unlistenAccent?.();
       if (hold) setHeld(false);
       canvas.removeEventListener("pointerdown", onPointerDown);
@@ -266,19 +285,21 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointercancel", onPointerUp);
       reduced.removeEventListener("change", onReducedChange);
-      dark.removeEventListener("change", schedule);
       dprQuery.removeEventListener("change", onDpr);
       canvas.removeEventListener("webglcontextlost", onLost);
       canvas.removeEventListener("webglcontextrestored", onRestored);
       controlRef.current = null;
       renderer.dispose();
     };
-  }, []);
+  }, [input]);
 
   useEffect(() => {
+    pausedRef.current = paused;
     listeningRef.current = listening;
     stateRef.current = {
       ...stateRef.current,
+      reducedMotion:
+        paused || window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       visible,
       ready,
       working,
@@ -290,7 +311,7 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
     if (!listening) control.motion.clearLevels();
     if (!visible) control.releasePointer();
     control.schedule();
-  }, [visible, listening, ready, working, processing]);
+  }, [visible, listening, ready, working, processing, paused]);
 
   useEffect(() => {
     speechRef.current = speech;
@@ -311,9 +332,9 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
   useEffect(() => {
     const control = controlRef.current;
     if (!control) return;
-    control.renderer.setPalette(orbPalette(color, accent));
+    control.setPalette(orbPalette(color, accent));
     control.schedule();
-  }, [color, accent, fallback]);
+  }, [color, accent]);
 
   return (
     <div
@@ -322,7 +343,13 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
       aria-label={label}
     >
       <canvas ref={canvasRef} className="orb-canvas" aria-hidden="true" />
-      {fallback && <div className="orb-fallback" aria-hidden="true" />}
+      <canvas
+        ref={backupRef}
+        className="orb-fallback"
+        width={160}
+        height={96}
+        aria-hidden="true"
+      />
     </div>
   );
 };

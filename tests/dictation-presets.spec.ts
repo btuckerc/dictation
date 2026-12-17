@@ -136,3 +136,18 @@ test("failed accent save retains the previous selection", async ({ page }) => {
     page.getByRole("button", { name: "Blue", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
 });
+
+for (const scenario of ["retention", "retention-error"]) {
+  test(`model retention saves or rolls back on ${scenario}`, async ({
+    page,
+  }) => {
+    await page.goto("/tests/fixtures/presets.html?scenario=" + scenario);
+    await page.getByRole("button", { name: "After 5 minutes" }).click();
+    await page.getByRole("button", { name: "After 15 minutes" }).click();
+    const expected =
+      scenario === "retention" ? "After 15 minutes" : "After 5 minutes";
+    await expect(page.getByRole("button", { name: expected })).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("button", { name: expected })).toBeVisible();
+  });
+}

@@ -1,3 +1,4 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import i18n from "i18next";
@@ -8,6 +9,10 @@ import { AudioPlayerGroup } from "../../src/components/ui/AudioPlayer";
 import type { HistoryEntry } from "../../src/bindings";
 import "../../src/App.css";
 
+mockIPC((command) => {
+  if (command === "compare_history_accurate") return "Use PostgreSQL.";
+  throw new Error(command);
+});
 const longUnbrokenText =
   "https://example.com/" +
   "a-really-long-identifier-that-must-wrap-in-the-expanded-history-transcript-".repeat(

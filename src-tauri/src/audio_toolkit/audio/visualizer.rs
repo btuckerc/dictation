@@ -14,8 +14,7 @@ use std::sync::Arc;
 // low bands: with one shared reference the vowel bands always won and the
 // consonant bands (s, sh, f, t) never rose. A bucket may sit at most
 // `DB_BUCKET_GAP` below the loudest one, so a band that is merely noise is
-// never stretched to full height. Silero's gate in the recorder still zeroes
-// non-speech frames; the silence floor keeps room tone flat when VAD is off.
+// never stretched to full height.
 /// Anything quieter than this is drawn at rest (≈ -60 dBFS broadband room tone).
 const DB_SILENCE: f32 = -90.0;
 /// References never drop below this, so near-silence isn't stretched to full
@@ -40,6 +39,8 @@ pub struct AudioVisualiser {
     bucket_tilt_db: Vec<f32>,
     bucket_reference_db: Vec<f32>,
     release_per_frame_db: f32,
+    ambient_rms: f32,
+    window_rms: f32,
     buffer: Vec<f32>,
     window_size: usize,
     buckets: usize,
@@ -105,6 +106,8 @@ impl AudioVisualiser {
             bucket_tilt_db,
             bucket_reference_db: vec![DB_REFERENCE_FLOOR; buckets],
             release_per_frame_db: RELEASE_DB_PER_SEC * window_size as f32 / sample_rate as f32,
+            ambient_rms: 0.0,
+            window_rms: 0.0,
             buffer: Vec::with_capacity(window_size * 2),
             window_size,
             buckets,
@@ -120,17 +123,23 @@ impl AudioVisualiser {
             return None;
         }
 
-        // Take the required window of samples
-        let window_samples = &self.buffer[..self.window_size];
+        // A drain can span multiple windows. Display the most recent
+        // audio, matching the latest VAD decision for this chunk.
+        let window_samples = &self.buffer[self.buffer.len() - self.window_size..];
 
         // Remove DC component
         let mean = window_samples.iter().sum::<f32>() / self.window_size as f32;
 
-        // Apply window function and prepare FFT input
+        // Measure the same DC-free window used for the spectrum.
+        let mut power = 0.0;
         for (i, &sample) in window_samples.iter().enumerate() {
-            let windowed_sample = (sample - mean) * self.window[i];
+            let centered = sample - mean;
+            power += centered * centered;
+            let windowed_sample = centered * self.window[i];
             self.fft_input[i] = Complex32::new(windowed_sample, 0.0);
         }
+
+        self.window_rms = (power / self.window_size as f32).sqrt();
 
         // Perform FFT
         self.fft.process(&mut self.fft_input);
@@ -185,7 +194,34 @@ impl AudioVisualiser {
         Some(buckets)
     }
 
+    /// Show the start of a sound while the detector is still collecting
+    /// its first frame. Only the meter sees this attenuated preview.
+    pub fn meter_levels(&mut self, samples: &[f32], speech: bool) -> Option<Vec<f32>> {
+        let mut bands = self.feed(samples)?;
+        if !speech {
+            // A new sound must clear both -56 dBFS and the recent room
+            // level. Steady fan noise loses its preview as the floor rises.
+            let threshold = (2.0 * self.ambient_rms).max(0.0016);
+            let gain = (0.32 * (self.window_rms / threshold).max(1.0).log2()).min(0.7);
+            for level in &mut bands {
+                *level *= gain;
+            }
+            // Follow upward slowly enough for a syllable to register,
+            // recover quickly in silence, after a loud click.
+            let seconds = self.release_per_frame_db / RELEASE_DB_PER_SEC;
+            let tau = if self.window_rms > self.ambient_rms {
+                0.24
+            } else {
+                0.06
+            };
+            self.ambient_rms +=
+                (self.window_rms - self.ambient_rms) * (1.0 - (-seconds / tau).exp());
+        }
+        Some(bands)
+    }
+
     pub fn reset(&mut self) {
+        self.ambient_rms = 0.0;
         self.buffer.clear();
         self.bucket_reference_db.fill(DB_REFERENCE_FLOOR);
     }
@@ -228,6 +264,58 @@ mod tests {
 
     fn mean(levels: &[f32]) -> f32 {
         levels.iter().sum::<f32>() / levels.len() as f32
+    }
+
+    #[test]
+    fn preview_responds_before_speech_confirmation_and_rejects_room_noise() {
+        let mut vis = AudioVisualiser::new(RATE, 1024, 16, 150.0, 8000.0);
+        let mut seed = 42_u32;
+        let noise: Vec<_> = (0..1024 * 128)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as f32 / u32::MAX as f32 - 0.5) * 0.00062
+            })
+            .collect();
+        for chunk in noise.chunks(1024) {
+            assert_eq!(
+                mean(&vis.meter_levels(chunk, false).expect("room tone")),
+                0.0
+            );
+        }
+        let signal = voice(-32.0, 1);
+        assert!(vis.meter_levels(&signal[..512], false).is_none());
+        let first = vis
+            .meter_levels(&signal[512..1024], false)
+            .expect("first spectrum");
+        assert!(mean(&first) > 0.2);
+        assert!(first.iter().all(|level| *level <= 0.7));
+        for _ in 0..12 {
+            vis.meter_levels(&signal[..1024], false);
+        }
+        assert_eq!(
+            mean(
+                &vis.meter_levels(&signal[..1024], false)
+                    .expect("steady sound")
+            ),
+            0.0
+        );
+        assert!(mean(&vis.meter_levels(&signal[..1024], true).expect("speech")) > 0.4);
+        vis.reset();
+        assert_eq!(
+            vis.meter_levels(&signal[..1024], false)
+                .expect("new session"),
+            first
+        );
+    }
+
+    #[test]
+    fn oversized_drain_uses_latest_audio_for_the_meter() {
+        let mut vis = AudioVisualiser::new(RATE, 1024, 16, 150.0, 8000.0);
+        let mut chunk = vec![0.0; 1024];
+        chunk.extend_from_slice(&voice(-24.0, 1)[..1024]);
+        assert!(mean(&vis.feed(&chunk).expect("speech at end")) > 0.3);
+        chunk.rotate_left(1024);
+        assert_eq!(mean(&vis.feed(&chunk).expect("silence at end")), 0.0);
     }
 
     #[test]

@@ -174,12 +174,18 @@ pub enum OverlayShape {
 pub enum ModelUnloadTimeout {
     Never,
     Immediately,
+    #[serde(rename = "min2")]
     Min2,
     #[default]
+    #[serde(rename = "min5")]
     Min5,
+    #[serde(rename = "min10")]
     Min10,
+    #[serde(rename = "min15")]
     Min15,
+    #[serde(rename = "hour1")]
     Hour1,
+    #[serde(rename = "sec15")]
     Sec15, // Debug mode only
 }
 
@@ -526,7 +532,7 @@ pub struct AppSettings {
     pub paste_delay_ms: u64,
     #[serde(default = "default_paste_delay_after_ms")]
     pub paste_delay_after_ms: u64,
-    /// Debug-gated ("beta") receipt-sequenced paste: restore the clipboard only
+    /// Receipt-sequenced paste: restore the clipboard only
     /// after the target app actually reads the transcript, instead of after a
     /// fixed delay. See `paste_tx`. macOS and Windows only.
     #[serde(default)]

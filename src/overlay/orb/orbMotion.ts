@@ -1,7 +1,4 @@
-// Turns the 16 adaptive mic bands and overlay state into compact shader
-// parameters. Prism speech changes filament geometry and radiance, never core
-// width. A pointer tug draws a small drop out of the rim that melts back.
-
+// Drive the interior light from microphone levels and the outer shape from touch.
 export const ORB_BANDS = 16;
 
 export interface OrbStateInput {
@@ -22,13 +19,13 @@ export interface OrbFrame {
   high: number;
   phase: number;
   amp: number;
-  breath: number;
   hue: number;
   mouthMix: number;
   motion: number;
-  bend: number;
-  bendPhase: number;
   radiance: number;
+  /** Slow expansion and colour drift, confined to listening pauses. */
+  idleBreath: number;
+  idleDrift: number;
   press: number;
   /** Tugged drop: centre and radius in blob half-height units, y up; the
    * radius is 0 at rest. */
@@ -44,20 +41,16 @@ export interface OrbFrame {
   tugX: number;
   tugY: number;
   lean: number;
-  lineAmp0: number;
-  lineAmp1: number;
-  lineAmp2: number;
-  linePhase0: number;
-  linePhase1: number;
-  linePhase2: number;
-  lineSplit: number;
-  lineHarmonic: number;
+  /** Half-width and displacement of the light in half-height units. */
+  trace: Float32Array;
+  fold: Float32Array;
 }
 
 export type OrbSpeechMode = "ribbon" | "prism";
 
+export const LEVEL_TIMEOUT_MS = 160;
 const TAU = Math.PI * 2;
-const APPEAR_MS = 340;
+const APPEAR_MS = 190;
 const LEAVE_MS = 160;
 const ONSET_RISE = 0.12;
 const ONSET_REFRACTORY_MS = 120;
@@ -77,7 +70,7 @@ const follow = (
 const unit = (x: number) => Math.max(0, Math.min(1, x));
 
 export function mouthDrive(e: number, low: number, mid: number, high: number) {
-  return unit((0.55 * e + 0.15 * low + 0.23 * mid + 0.07 * high - 0.05) / 0.75);
+  return unit((0.55 * e + 0.15 * low + 0.23 * mid + 0.07 * high - 0.05) / 0.95);
 }
 
 export function mouthOnset(
@@ -126,105 +119,87 @@ class Spring {
   }
 }
 
+// The current level opens both folds immediately. Their contours follow
+// changes in the last 256 ms of sound, independent of absolute pitch.
 class PrismMotion {
-  private sampleAt = -Infinity;
   private target = 0;
-  private tl = 0;
-  private tm = 0;
-  private th = 0;
-  private a = 0;
-  private low = 0;
-  private mid = 0;
-  private high = 0;
-  private radiance = 0.18;
-  private p0 = 0.2;
-  private p1 = 2.2;
-  private p2 = 4.1;
-  private bendPhase = 0;
+  private voice = 0;
+  private tone = 0;
+  private mean = 0;
+  private change = 0;
+  private quiet = 0;
+  private history: { at: number; value: number }[] = [];
 
   clear() {
-    this.sampleAt = -Infinity;
-    this.target = this.tl = this.tm = this.th = 0;
+    this.target = this.tone = 0;
   }
 
   reset() {
     this.clear();
-    this.a = this.low = this.mid = this.high = 0;
-    this.radiance = 0.18;
-    this.p0 = 0.2;
-    this.p1 = 2.2;
-    this.p2 = 4.1;
-    this.bendPhase = 0;
+    this.voice = this.mean = this.change = this.quiet = 0;
+    this.history.length = 0;
   }
 
-  sample(e: number, low: number, mid: number, high: number, now: number) {
-    this.sampleAt = now;
-    this.target = mouthDrive(e, low, mid, high);
-    this.tl = low;
-    this.tm = mid;
-    this.th = high;
+  sample(rms: number, low: number, balance: number, drive: number) {
+    this.target = drive;
+    this.tone = 0.65 * rms + 0.35 * low + 0.22 * balance;
   }
 
-  step(
-    dt: number,
-    now: number,
-    input: OrbStateInput,
-    f: OrbFrame,
-    clock: number,
-  ) {
-    const active = input.visible && input.ready && !input.working;
-    const fresh = active && now - this.sampleAt <= 160;
-    const target = fresh ? this.target : 0;
-    this.a = follow(this.a, target, dt, 35, 180);
-    this.low = follow(this.low, fresh ? this.tl : 0, dt, 55, 220);
-    this.mid = follow(this.mid, fresh ? this.tm : 0, dt, 40, 180);
-    this.high = follow(this.high, fresh ? this.th : 0, dt, 25, 130);
-
+  step(dt: number, now: number, input: OrbStateInput, f: OrbFrame) {
     const still = input.reducedMotion;
-    const idleBreath = still ? 0 : 0.01 * Math.sin((TAU * clock) / 11);
-    const rest = input.ready ? 0.18 : 0.1;
-    const radianceTarget =
-      rest + (still ? 0.28 : 0.72) * this.a + idleBreath * (1 - this.a);
-    this.radiance = follow(
-      this.radiance,
-      radianceTarget,
-      dt,
-      still ? 120 : 22,
-      still ? 260 : 140,
-    );
-    f.radiance = this.radiance;
-
-    // Voice moves and brightens the filaments; their width never changes.
-    // A faint idle drift keeps the line alive; thinking splits and rolls it.
-    const motion = still ? 0 : 1;
-    const think = f.think;
-    const split = unit((this.a - 0.04) / 0.2);
-    f.lineSplit =
-      motion * Math.max(split * split * (3 - 2 * split), 0.7 * think);
-    f.lineAmp0 =
-      motion * (0.02 + 0.3 * this.a * (0.6 + 0.4 * this.mid) + 0.05 * think);
-    f.lineAmp1 =
-      motion * (0.02 + 0.38 * this.a * (0.6 + 0.4 * this.low) + 0.08 * think);
-    f.lineAmp2 =
-      motion * (0.015 + 0.24 * this.a * (0.5 + 0.5 * this.high) + 0.06 * think);
-    f.lineHarmonic = motion * 0.18 * this.high;
-
-    if (!still) {
-      const drift = 0.45 + 1.6 * think;
-      this.p0 = (this.p0 + dt * (drift + this.a * (0.8 + 2.0 * this.a))) % TAU;
-      this.p1 =
-        (this.p1 - dt * (0.8 * drift + this.a * (0.7 + 1.65 * this.a)) + TAU) %
-        TAU;
-      this.p2 =
-        (this.p2 + dt * (1.1 * drift + this.a * (0.9 + 2.4 * this.a))) % TAU;
-      this.bendPhase =
-        (this.bendPhase + dt * (0.12 + this.a * (0.18 + 0.35 * this.a))) % TAU;
+    this.voice = still
+      ? this.target
+      : follow(this.voice, this.target, dt, 9, 54);
+    const v = this.voice;
+    this.quiet = this.target ? 0 : this.quiet + dt;
+    const h = this.history;
+    if (still || this.quiet > 0.18) {
+      h.length = 0;
+      this.mean = this.change = 0;
+    } else {
+      this.mean = follow(this.mean, this.tone, dt, 96, 96);
+      this.change = follow(
+        this.change,
+        Math.tanh((this.tone - this.mean) / 0.16),
+        dt,
+        32,
+        32,
+      );
+      while (h.length && h[0].at < now - 340) h.shift();
+      if (h.length || this.target) h.push({ at: now, value: this.change });
     }
-    f.linePhase0 = this.p0;
-    f.linePhase1 = this.p1;
-    f.linePhase2 = this.p2;
-    f.bend = still ? 0.02 : 0.02 + 0.05 * this.a;
-    f.bendPhase = still ? 0 : this.bendPhase;
+    f.radiance = (input.ready ? 0.22 : 0.08) + 0.73 * v;
+    f.radiance += (0.55 - f.radiance) * f.think;
+    // Keep the ambient clock independent of voice speed. Let even a quiet
+    // syllable take over without waiting for the current breath to finish.
+    const idle = still
+      ? 0
+      : f.ready * (1 - f.think) * (1 - unit(v / 0.28)) ** 2;
+    f.idleBreath = idle * Math.sin((TAU * now) / 4800);
+    f.idleDrift = idle * Math.sin((TAU * now) / 7100);
+    const pulse = still ? 0 : Math.sin(f.phase);
+    for (let i = 0; i < 65; i++) {
+      const x = i / 32 - 1;
+      // Round off the shoulders before fading the tips into black.
+      const taper = Math.sqrt((1 - x * x) * (1 - 0.55 * x * x));
+      const at = now - (64 - i) * 4;
+      // Smooth only the contour. A compact kernel keeps frame cost bounded.
+      let sum = 0,
+        weight = 0;
+      for (const point of h) {
+        const d = (point.at - at) / 76;
+        if (Math.abs(d) >= 1) continue;
+        const w = (1 - d * d) ** 3;
+        weight += w;
+        sum += point.value * w;
+      }
+      const z = sum / Math.max(1, weight);
+      const tilt = still ? x * (f.high - f.low) : 0;
+      const width = v * (0.48 + 0.19 * tilt);
+      f.trace[i] = taper * (width + (0.21 + 0.04 * pulse - width) * f.think);
+      f.fold[i] =
+        taper * (0.42 * v * z * (1 - f.think) + 0.12 * pulse * x * f.think);
+    }
   }
 }
 
@@ -484,6 +459,7 @@ export class OrbMotion {
   private levelTargets = { energy: 0, low: 0, mid: 0, high: 0 };
   private voice = 0;
   private fastEnergy = 0;
+  private sampleAt = -Infinity;
   private lastOnset = -Infinity;
   private presenceFrom = 0;
   private presenceTo = 0;
@@ -506,13 +482,12 @@ export class OrbMotion {
     high: 0,
     phase: 0,
     amp: 0,
-    breath: 0,
     hue: 0,
     mouthMix: 0,
     motion: 1,
-    bend: 0.02,
-    bendPhase: 0,
     radiance: 0.18,
+    idleBreath: 0,
+    idleDrift: 0,
     press: 0,
     dropX: 0,
     dropY: 0,
@@ -522,14 +497,8 @@ export class OrbMotion {
     tugX: 1,
     tugY: 0,
     lean: 0,
-    lineAmp0: 0,
-    lineAmp1: 0,
-    lineAmp2: 0,
-    linePhase0: 0.2,
-    linePhase1: 2.2,
-    linePhase2: 4.1,
-    lineSplit: 0,
-    lineHarmonic: 0,
+    trace: new Float32Array(65),
+    fold: new Float32Array(65),
   };
 
   get current(): OrbFrame {
@@ -564,7 +533,7 @@ export class OrbMotion {
     const prev = this.input;
     this.input = next;
     if (next.visible !== prev.visible) {
-      if (next.visible && this.frame.presence <= 0.001) this.prism.reset();
+      if (next.visible) this.prism.reset();
       this.presenceFrom = this.frame.presence;
       this.presenceTo = next.visible ? 1 : 0;
       this.presenceStart = now;
@@ -588,6 +557,7 @@ export class OrbMotion {
   }
 
   clearLevels() {
+    this.sampleAt = -Infinity;
     this.levelTargets.energy = 0;
     this.levelTargets.low = 0;
     this.levelTargets.mid = 0;
@@ -598,30 +568,38 @@ export class OrbMotion {
   setLevels(bands: ArrayLike<number>, now: number) {
     let peak = 0;
     let power = 0;
-    let low = 0;
+    let low = 0,
+      balance = 0;
     let mid = 0;
     let high = 0;
     for (let i = 0; i < ORB_BANDS; i++) {
       const value = Math.max(0, Math.min(1, Number(bands[i]) || 0));
       peak = Math.max(peak, value);
       power += value * value;
-      if (i < 4) low += value;
-      else if (i < 10) mid += value;
+      if (i < 4) {
+        low += value;
+        balance += i < 2 ? value : -value;
+      } else if (i < 10) mid += value;
       else high += value;
     }
     const rms = Math.sqrt(power / ORB_BANDS);
     const energy = Math.min(1, 0.5 * peak + 0.5 * rms);
+    this.sampleAt = now;
     this.levelTargets.energy = energy;
     this.levelTargets.low = low / 4;
     this.levelTargets.mid = mid / 6;
     this.levelTargets.high = high / 6;
     if (this.input.visible && this.input.ready && !this.input.working)
       this.prism.sample(
-        energy,
-        this.levelTargets.low,
-        this.levelTargets.mid,
-        this.levelTargets.high,
-        now,
+        rms,
+        low / 4,
+        balance / 2,
+        mouthDrive(
+          energy,
+          this.levelTargets.low,
+          this.levelTargets.mid,
+          this.levelTargets.high,
+        ),
       );
     if (
       energy - this.fastEnergy > ONSET_RISE &&
@@ -650,15 +628,17 @@ export class OrbMotion {
         (this.presenceTo - this.presenceFrom) * eased(progress);
     }
 
+    const fresh = now - this.sampleAt <= LEVEL_TIMEOUT_MS;
+    if (!fresh && this.sampleAt !== -Infinity) this.clearLevels();
     const t = this.levelTargets;
-    f.energy = follow(f.energy, t.energy, dt, 65, 240);
-    f.low = follow(f.low, t.low, dt, 40, 220);
-    f.mid = follow(f.mid, t.mid, dt, 40, 220);
-    f.high = follow(f.high, t.high, dt, 40, 220);
-    this.voice = follow(this.voice, t.energy, dt, 35, 170);
+    f.energy = still ? t.energy : follow(f.energy, t.energy, dt, 10, 62);
+    f.low = still ? t.low : follow(f.low, t.low, dt, 10, 62);
+    f.mid = still ? t.mid : follow(f.mid, t.mid, dt, 10, 62);
+    f.high = still ? t.high : follow(f.high, t.high, dt, 10, 62);
+    this.voice = still ? t.energy : follow(this.voice, t.energy, dt, 9, 56);
     f.ready = still
       ? Number(input.ready)
-      : follow(f.ready, Number(input.ready), dt, 90, 90);
+      : follow(f.ready, Number(input.ready), dt, 30, 90);
     f.think = still
       ? Number(input.working)
       : follow(f.think, Number(input.working), dt, 130, 160);
@@ -667,14 +647,14 @@ export class OrbMotion {
     const wave = (period: number) =>
       still ? 0 : Math.sin((TAU * this.clock) / period);
     const armAmp = 0.05 + 0.012 * wave(11);
-    const listenAmp = 0.1 + 0.2 * this.voice + 0.04 * this.readyBloom;
-    const thinkAmp = 0.18;
+    const listenAmp =
+      0.13 + 0.38 * this.voice + (still ? 0 : 0.04 * this.readyBloom);
+    const thinkAmp = 0.32;
     const waiting = armAmp + (listenAmp - armAmp) * f.ready;
     f.amp = waiting + (thinkAmp - waiting) * f.think;
     const speed = still ? 0 : 1.1 + 3.6 * this.voice * f.ready + f.think * 3;
     f.phase = (f.phase + dt * speed) % (TAU * 1000);
     f.hue = still ? 0 : (f.hue + dt * f.think * 0.55) % TAU;
-    f.breath = still ? 0 : 0.01 * wave(11);
 
     const blend = unit((now - this.mouthStart) / MODE_BLEND_MS);
     f.mouthMix = still
@@ -683,7 +663,9 @@ export class OrbMotion {
         (this.mouthTo - this.mouthFrom) * blend * blend * (3 - 2 * blend);
     f.motion = still ? 0 : 1;
     this.touch.step(dt, input, f);
-    this.prism.step(dt, now, input, f, this.clock);
+    // Begin release after three missed meter packets, before the hard expiry.
+    if (now - this.sampleAt > 72) this.prism.clear();
+    this.prism.step(dt, now, input, f);
     return f;
   }
 }

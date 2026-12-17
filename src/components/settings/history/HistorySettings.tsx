@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Copy,
   FolderOpen,
+  Columns2,
   RotateCcw,
   Star,
   Trash2,
@@ -325,6 +326,8 @@ export const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   const { t, i18n } = useTranslation();
   const [showCopied, setShowCopied] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [comparing, setComparing] = useState(false);
+  const [alternative, setAlternative] = useState<string | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
 
   const transcript = entry.post_processed_text ?? entry.transcription_text;
@@ -354,7 +357,33 @@ export const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
     }
   };
 
+  const compareAccurate = async () => {
+    if (alternative !== null) {
+      setAlternative(null);
+      return;
+    }
+    setComparing(true);
+    try {
+      const result = await commands.compareHistoryAccurate(entry.id);
+      if (result.status === "ok") {
+        setAlternative(result.data);
+        setIsExpanded(true);
+      } else if (result.error === "missing") {
+        toast.error(t("settings.history.needWhisper"));
+      } else if (result.error === "busy") {
+        toast.error(t("settings.history.compareBusy"));
+      } else {
+        toast.error(t("settings.history.retranscribeError"));
+      }
+    } catch {
+      toast.error(t("settings.history.retranscribeError"));
+    } finally {
+      setComparing(false);
+    }
+  };
+
   const handleRetranscribe = async () => {
+    setAlternative(null);
     try {
       setRetrying(true);
       await retryTranscription(entry.id);
@@ -401,8 +430,20 @@ export const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             />
           </IconButton>
           <IconButton
+            onClick={compareAccurate}
+            disabled={retrying || comparing}
+            active={alternative !== null}
+            title={t(
+              alternative !== null
+                ? "settings.history.closeComparison"
+                : "settings.history.compareAccurate",
+            )}
+          >
+            <Columns2 width={16} height={16} />
+          </IconButton>
+          <IconButton
             onClick={handleRetranscribe}
-            disabled={retrying}
+            disabled={retrying || comparing}
             title={t("settings.history.retranscribe")}
           >
             <RotateCcw
@@ -491,6 +532,31 @@ export const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
         )}
       </div>
 
+      {comparing && (
+        <p role="status" className="text-sm text-text/70">
+          {t("settings.history.comparing")}
+        </p>
+      )}
+      {alternative !== null && (
+        <div className="rounded-lg bg-mid-gray/10 p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium">
+              {t("settings.history.whisperResult")}
+            </span>
+            <IconButton
+              onClick={() => onCopyText(alternative)}
+              title={t("settings.history.copyAlternative")}
+            >
+              <Copy width={16} height={16} />
+            </IconButton>
+          </div>
+          <p className="whitespace-pre-wrap text-sm select-text [overflow-wrap:anywhere]">
+            {alternative === transcript
+              ? t("settings.history.identical")
+              : alternative}
+          </p>
+        </div>
+      )}
       <AudioPlayer onLoadRequest={handleLoadAudio} className="w-full" />
     </div>
   );
