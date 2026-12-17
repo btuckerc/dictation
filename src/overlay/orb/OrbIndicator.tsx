@@ -182,6 +182,10 @@ export const OrbIndicator: React.FC<OrbIndicatorProps> = ({
       frame = requestAnimationFrame(tick);
     };
     const onReducedChange = () => {
+      // A fresh sample may have arrived before continuous rendering stopped.
+      window.clearTimeout(expiry);
+      if (reduced.matches && !pausedRef.current)
+        expiry = window.setTimeout(schedule, LEVEL_TIMEOUT_MS + 25);
       stateRef.current = {
         ...stateRef.current,
         reducedMotion: pausedRef.current || reduced.matches,
