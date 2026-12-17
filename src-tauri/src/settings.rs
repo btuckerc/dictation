@@ -532,9 +532,7 @@ pub struct AppSettings {
     pub paste_delay_ms: u64,
     #[serde(default = "default_paste_delay_after_ms")]
     pub paste_delay_after_ms: u64,
-    /// Receipt-sequenced paste: restore the clipboard only
-    /// after the target app actually reads the transcript, instead of after a
-    /// fixed delay. See `paste_tx`. macOS and Windows only.
+    /// Use a macOS Accessibility edit or Windows delayed clipboard rendering.
     #[serde(default)]
     pub reliable_paste: bool,
     #[serde(default = "default_typing_tool")]

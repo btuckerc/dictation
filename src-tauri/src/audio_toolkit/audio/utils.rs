@@ -36,7 +36,8 @@ pub fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut writer = WavWriter::create(file_path.as_ref(), spec)?;
+    let file = std::fs::File::create_new(file_path.as_ref())?;
+    let mut writer = WavWriter::new(std::io::BufWriter::new(file), spec)?;
 
     // Convert f32 samples to i16 for WAV
     for sample in samples {
@@ -47,4 +48,19 @@ pub fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()
     writer.finalize()?;
     debug!("Saved WAV file: {:?}", file_path.as_ref());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_to_a_retained_path_cannot_overwrite_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.wav");
+        save_wav_file(&path, &[0.25, -0.5]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(save_wav_file(&path, &[0.75]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 }

@@ -760,7 +760,7 @@ impl ShortcutAction for TranscribeAction {
                 } else {
                     // Save WAV concurrently with transcription
                     let sample_count = samples.len();
-                    let file_name = format!("dictation-{}.wav", chrono::Utc::now().timestamp());
+                    let file_name = format!("dictation-{}.wav", uuid::Uuid::new_v4());
                     let wav_path = hm.recordings_dir().join(&file_name);
                     let samples = Arc::new(samples);
                     let samples_for_wav = Arc::clone(&samples);

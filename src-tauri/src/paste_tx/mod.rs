@@ -1,51 +1,17 @@
-//! Receipt-sequenced clipboard paste ("reliable paste").
-//!
-//! The legacy clipboard paste (`clipboard::paste_via_clipboard`) restores the
-//! previous clipboard after a fixed delay. The paste keystroke is only
-//! *enqueued* at that point — the target application reads the clipboard
-//! whenever its event loop gets to it, so any fixed delay can lose the race
-//! and the user gets their old clipboard pasted back (#502).
-//!
-//! This module instead publishes the transcript as a *lazy promise* and waits
-//! for the operating system to tell us that a consumer actually read the
-//! clipboard — a "receipt" — before restoring:
-//!
-//! - Windows: delayed rendering (`SetClipboardData(CF_UNICODETEXT, NULL)`),
-//!   the owner window receives `WM_RENDERFORMAT` on read.
-//! - macOS: `declareTypes:owner:` with an owner object, the pasteboard calls
-//!   `pasteboard:provideDataForType:` on read.
-//!
-//! A receipt cannot identify the consumer. Two rules govern restoration:
-//!
-//! 1. Only receipts observed *after* the paste chord was injected count. A
-//!    read before that is an eager third party (clipboard manager, antivirus)
-//!    reacting to the clipboard change itself.
-//! 2. Restoration only happens while we still own the clipboard
-//!    (sequence number / changeCount unchanged, no ownership-lost event). If
-//!    the user copied something else in the meantime, their action wins.
-//!
-//! The restore is additionally gated on a short quiet period after the *last*
-//! receipt, because some applications read the clipboard several times per
-//! paste (Chromium probes, then reads). A bounded timeout caps how long the
-//! transcript may occupy the clipboard; the failure mode is always "the
-//! transcript stays on the clipboard a bit longer", never "stale content gets
-//! pasted".
+//! Reliable Paste uses one Accessibility selection edit on macOS.
+//! Windows uses delayed clipboard rendering and waits for a read receipt.
 
-// The shared transaction state is compiled on all platforms (for the unit
-// tests), but only the macOS/Windows platform modules consume all of it.
-#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::finish_on_exit;
+pub(crate) use macos::insert_selection;
 #[cfg(target_os = "windows")]
 mod windows;
 
-#[cfg(target_os = "macos")]
-use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
@@ -163,17 +129,13 @@ pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
 /// systems dropped chords released too quickly (#164).
 ///
 /// The hold no longer blocks the caller: the release is deferred to a helper
-/// thread (see `input::send_paste_chord_deferred`). That matters on macOS,
-/// where AppKit services the promised pasteboard data on the main run loop — a
-/// main thread asleep in the hold delays the target's read, and thereby the
-/// visible paste, by the full hold (upstream measured ~110ms visible latency
-/// with a blocking 100ms hold vs ~20ms with a 10ms hold).
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// thread (see `input::send_paste_chord_deferred`).
+#[cfg(target_os = "windows")]
 const CHORD_HOLD: Duration = Duration::from_millis(100);
 
 /// Sends the platform paste chord for the configured method, returning right
 /// after the key click while the modifier hold completes in the background.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn send_chord(
     app_handle: &tauri::AppHandle,
     enigo: &mut enigo::Enigo,
@@ -185,14 +147,14 @@ pub(crate) fn send_chord(
 
 /// Starts a guarded clipboard transaction. Only Windows supports
 /// automatic submission here. On macOS, propagate setup errors to the UI.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn try_reliable_paste(
     text: &str,
     app_handle: &tauri::AppHandle,
     paste_method: &crate::settings::PasteMethod,
     enigo: &mut enigo::Enigo,
-    #[cfg(target_os = "windows")] auto_submit: bool,
-    #[cfg(target_os = "windows")] auto_submit_key: crate::settings::AutoSubmitKey,
+    auto_submit: bool,
+    auto_submit_key: crate::settings::AutoSubmitKey,
     clipboard_handling: crate::settings::ClipboardHandling,
 ) -> Result<(), String> {
     platform::run(
@@ -200,9 +162,7 @@ pub(crate) fn try_reliable_paste(
         app_handle,
         paste_method,
         enigo,
-        #[cfg(target_os = "windows")]
         auto_submit,
-        #[cfg(target_os = "windows")]
         auto_submit_key,
         clipboard_handling,
     )

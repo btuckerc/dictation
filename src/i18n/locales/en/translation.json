@@ -570,7 +570,7 @@
         }
       },
       "autoSubmit": {
-        "manualSubmit": "Press Return yourself when using Reliable Paste on macOS. Clipboard reads cannot confirm which app received the text.",
+        "manualSubmit": "Reliable Paste on macOS inserts text only. Press Return yourself to submit.",
         "title": "Auto Submit",
         "description": "Automatically send the selected key combination after text insertion. Cmd+Enter applies on macOS, while Windows/Linux use Super+Enter.",
         "options": {
@@ -819,7 +819,7 @@
       },
       "reliablePaste": {
         "title": "Reliable Paste",
-        "macDescription": "When preserving copied items, use macOS Accessibility to insert text without changing the clipboard. Some apps do not support this. Turn off Reliable Paste to use fixed delays. Press Return yourself to submit.",
+        "macDescription": "Use macOS Accessibility to insert the whole transcript into the focused text field. Some apps do not support this. Turn off Reliable Paste to use fixed delays. Press Return yourself to submit.",
         "description": "Send the paste shortcut immediately and restore the clipboard after a read or timeout. Turn this off to use the fixed paste delays."
       },
       "recordingBuffer": {

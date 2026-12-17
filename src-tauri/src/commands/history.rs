@@ -161,12 +161,10 @@ pub async fn compare_history_accurate(
     transcription_manager: State<'_, Arc<TranscriptionManager>>,
     id: i64,
 ) -> Result<String, String> {
-    let entry = history_manager
-        .get_entry_by_id(id)
-        .await
+    let path = history_manager
+        .comparison_audio_path(id)
         .map_err(|_| "history")?
         .ok_or("history")?;
-    let path = history_manager.get_audio_file_path(&entry.file_name);
     let tm = Arc::clone(&transcription_manager);
     tauri::async_runtime::spawn_blocking(move || {
         let samples = crate::audio_toolkit::read_wav_samples(&path).map_err(|_| "audio")?;

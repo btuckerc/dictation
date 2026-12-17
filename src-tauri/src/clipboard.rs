@@ -806,9 +806,17 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             )?;
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
-            // A macOS setup failure can mean a newer copy arrived.
-            // Retrying via fixed delays would overwrite that copy.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            if settings.reliable_paste {
+                // Never queue Cmd+V against a mutable system clipboard. Only
+                // copy after the target accepts the entire selection edit.
+                crate::paste_tx::insert_selection(&text)?;
+                if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+                    write_text_to_clipboard(&app_handle, &text)?;
+                }
+                return Ok(());
+            }
+            #[cfg(target_os = "windows")]
             if settings.reliable_paste {
                 let reliable_result = with_enigo(&app_handle, |enigo| {
                     crate::paste_tx::try_reliable_paste(
@@ -816,16 +824,11 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                         &app_handle,
                         &paste_method,
                         enigo,
-                        #[cfg(target_os = "windows")]
                         settings.auto_submit,
-                        #[cfg(target_os = "windows")]
                         settings.auto_submit_key,
                         settings.clipboard_handling,
                     )
                 });
-                #[cfg(target_os = "macos")]
-                return reliable_result;
-                #[cfg(target_os = "windows")]
                 match reliable_result {
                     Ok(()) => return Ok(()),
                     Err(e) => {

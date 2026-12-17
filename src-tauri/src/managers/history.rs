@@ -579,6 +579,25 @@ impl HistoryManager {
         self.recordings_dir.join(file_name)
     }
 
+    /// Legacy files used seconds as their entire identifier. Do not guess
+    /// which recording belongs to an entry if two rows share a filename.
+    pub fn comparison_audio_path(&self, id: i64) -> Result<Option<PathBuf>> {
+        let conn = self.get_connection()?;
+        Ok(Self::comparison_file(&conn, id)?.map(|name| self.get_audio_file_path(&name)))
+    }
+
+    fn comparison_file(conn: &Connection, id: i64) -> Result<Option<String>> {
+        Ok(conn
+            .query_row(
+                "SELECT h.file_name FROM transcription_history h WHERE h.id = ?1
+             AND NOT EXISTS (SELECT 1 FROM transcription_history other
+                 WHERE other.file_name = h.file_name AND other.id != h.id)",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub async fn get_entry_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
@@ -647,6 +666,24 @@ impl HistoryManager {
 mod tests {
     use super::*;
     use rusqlite::{params, Connection};
+
+    #[test]
+    fn comparison_rejects_ambiguous_legacy_recordings() {
+        let conn = setup_conn();
+        insert_entry(&conn, 10, "first", None);
+        assert_eq!(
+            HistoryManager::comparison_file(&conn, 1)
+                .unwrap()
+                .as_deref(),
+            Some("dictation-10.wav")
+        );
+        insert_entry(&conn, 10, "second", None);
+        for id in [1, 2] {
+            assert!(HistoryManager::comparison_file(&conn, id)
+                .unwrap()
+                .is_none());
+        }
+    }
 
     fn setup_conn() -> Connection {
         let conn = Connection::open_in_memory().expect("open in-memory db");
