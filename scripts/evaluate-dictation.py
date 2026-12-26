@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,8 +32,10 @@ def tokenize(text: str) -> list[str]:
 
 def word_error_counts(reference: str, hypothesis: str) -> dict[str, int]:
     """Compute Levenshtein substitutions, deletions, and insertions by word."""
-    ref = tokenize(reference)
-    hyp = tokenize(hypothesis)
+    return _counts(tokenize(reference), tokenize(hypothesis))
+
+
+def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
     # Each cell is (cost, substitutions, deletions, insertions). Keeping all
     # counters in the DP state avoids inferring counts from the final cost.
     previous = [(j, 0, 0, j) for j in range(len(hyp) + 1)]
@@ -61,10 +65,61 @@ def word_error_counts(reference: str, hypothesis: str) -> dict[str, int]:
 
 
 def normalized_wer(reference: str, hypothesis: str) -> dict[str, Any]:
-    counts = word_error_counts(reference, hypothesis)
+    return _normalize(word_error_counts(reference, hypothesis))
+
+
+def _normalize(counts: dict[str, Any]) -> dict[str, Any]:
     denominator = counts["reference_words"]
     counts["wer"] = counts["errors"] / denominator if denominator else (0.0 if not counts["hypothesis_words"] else 1.0)
     return counts
+
+
+_SCORER = Path(__file__).resolve().parent / "scorer" / ".local" / "blood-score"
+_MIN_CELLS = 10_000
+_MAX_PAYLOAD_WORDS = 4_000_000  # 16 MB including length headers
+_FIELDS = ("reference_words", "hypothesis_words", "substitutions", "deletions", "insertions", "errors")
+
+
+def _blood_counts(pairs: list[tuple[list[str], list[str]]]) -> list[dict[str, int]]:
+    payload = bytearray()
+    for ref, hyp in pairs:
+        # IDs need only agree within a pair. No transcript text crosses the pipe.
+        vocab: dict[str, int] = {}
+        ids = [vocab.setdefault(word, len(vocab)) for word in itertools.chain(ref, hyp)]
+        payload.extend(struct.pack(f"<II{len(ids)}I", len(ref), len(hyp), *ids))
+    result = subprocess.run(
+        [str(_SCORER)], input=payload, capture_output=True, check=True, timeout=30,
+    )
+    lines = result.stdout.splitlines()
+    if len(lines) != len(pairs):
+        raise ValueError("incomplete scorer batch")
+    rows = []
+    for line, (ref, hyp) in zip(lines, pairs):
+        values = tuple(map(int, line.split()))
+        m, n, subs, dels, ins, errors = values
+        if (min(values) < 0 or (m, n) != (len(ref), len(hyp))
+                or m - dels != n - ins or subs > m - dels
+                or errors != subs + dels + ins or errors > max(m, n)):
+            raise ValueError("invalid scorer counts")
+        rows.append(dict(zip(_FIELDS, values)))
+    return rows
+
+
+def _batch_wer(rows: list[dict[str, Any]]) -> None:
+    """Score a candidate in output order, falling back for the entire batch."""
+    pairs = [(tokenize(row["reference"]), tokenize(row["raw_transcript"])) for row in rows]
+    counts = None
+    if (sum(len(a) * len(b) for a, b in pairs) >= _MIN_CELLS
+            and sum(2 + len(a) + len(b) for a, b in pairs) <= _MAX_PAYLOAD_WORDS):
+        try:
+            if _SCORER.is_file():
+                counts = _blood_counts(pairs)
+        except (OSError, subprocess.SubprocessError, ValueError, struct.error):
+            pass  # Optional accelerator unavailable or incompatible.
+    if counts is None:
+        counts = [_counts(a, b) for a, b in pairs]
+    for row, score in zip(rows, counts):
+        row["wer"] = _normalize(score)
 
 
 def protected_term_recall(transcript: str, protected_terms: Iterable[str]) -> dict[str, Any]:
@@ -199,11 +254,11 @@ def evaluate(manifest_path: Path, cli: Path, backend: str | None = None, threads
                     "raw_transcript": transcript,
                     "wall_ms": (now - previous) * 1000,
                     "engine_ms": engine,
-                    "wer": normalized_wer(inputs[index]["reference"], transcript),
                     "protected_term_recall": protected_term_recall(transcript, inputs[index].get("protected_terms", [])),
                 }
                 rows.append(result)
                 previous = now
+            process.stdout.close()
             returncode = process.wait()
             total_wall_ms = (time.perf_counter() - started) * 1000
             stderr_handle.close()
@@ -213,6 +268,7 @@ def evaluate(manifest_path: Path, cli: Path, backend: str | None = None, threads
                 raise RuntimeError(f"{candidate['name']} failed with exit code {returncode}: {stderr[-2000:]}")
             if len(rows) != len(inputs):
                 raise RuntimeError(f"{candidate['name']} returned {len(rows)} results for {len(inputs)} inputs")
+            _batch_wer(rows)
             total_reference_words = sum(row["wer"]["reference_words"] for row in rows)
             total_errors = sum(row["wer"]["errors"] for row in rows)
             total_terms = sum(row["protected_term_recall"]["total"] for row in rows)

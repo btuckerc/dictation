@@ -1,5 +1,10 @@
 import importlib.util
+import itertools
+import json
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -58,6 +63,71 @@ class EvaluationMetricsTests(unittest.TestCase):
         result = MODULE.protected_term_recall("Keep the OAuth callback URL.", ["oauth", "URL", "callback URL"])
         self.assertEqual(result["found"], 2)
         self.assertEqual(result["missing_terms"], ["oauth"])
+
+
+class BatchScoringTests(unittest.TestCase):
+    def test_small_and_oversized_batches_skip_helper(self):
+        rows = [{"reference": "a b", "raw_transcript": "b a"}]
+        with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(MODULE, "_blood_counts") as helper:
+            MODULE._batch_wer(rows)
+            with patch.object(MODULE, "_MIN_CELLS", 1), patch.object(MODULE, "_MAX_PAYLOAD_WORDS", 5):
+                MODULE._batch_wer(rows)
+            helper.assert_not_called()
+        self.assertEqual(rows[0]["wer"], MODULE.normalized_wer("a b", "b a"))
+
+    def test_helper_failures_discard_entire_batch(self):
+        rows = [{"reference": "a b", "raw_transcript": "b a"},
+                {"reference": "a " * 100, "raw_transcript": "a " * 100}]
+        expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
+        # A plausible but wrong first result must also be discarded.
+        first = b"2 2 0 1 1 2\n"
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired("score", 30),
+                        subprocess.CalledProcessError(1, "score"), first, first + b"invalid",
+                        first + b"100 100 0 1 0 1", first + b"1 1 0 0 0 0"):
+            with self.subTest(failure=failure), patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(
+                subprocess, "run"
+            ) as run:
+                if isinstance(failure, bytes):
+                    run.return_value.stdout = failure
+                else:
+                    run.side_effect = failure
+                MODULE._batch_wer(rows)
+                run.assert_called_once()
+                self.assertEqual([r.pop("wer") for r in rows], expected)
+
+    @unittest.skipUnless(MODULE._SCORER.is_file(), "build scripts/scorer first")
+    def test_native_ties_unicode_empty_and_multibuffer_payload(self):
+        words = [" ".join(p) for n in range(6) for p in itertools.product("ab", repeat=n)]
+        pairs = list(itertools.product(words, repeat=2))
+        pairs.extend([("Straße Σ ς", "STRASSE σ σ"), ("l’été 東京", "L'été 東京"),
+                      ("", " ".join(f"id{i}" for i in range(17000)))])
+        actual = MODULE._blood_counts([(MODULE.tokenize(a), MODULE.tokenize(b)) for a, b in pairs])
+        self.assertEqual(actual, [MODULE.word_error_counts(a, b) for a, b in pairs])
+
+    def test_evaluate_scores_one_candidate_in_cli_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cli = root / "fake-cli"
+            cli.write_text("""#!/usr/bin/env python3
+import json, sys
+with open(sys.argv[sys.argv.index("--batch") + 1]) as batch:
+    for path in reversed(batch.read().splitlines()):
+        print(json.dumps({"file": path, "text": "STRASSE " * 100 if path.endswith("one") else "noise"}))
+""")
+            cli.chmod(0o700)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "inputs": [{"path": "one", "reference": "Straße " * 100, "protected_terms": ["STRASSE"]},
+                           {"path": "two", "reference": ""}],
+                "candidates": [{"name": "fake", "model": "fake-cli"}],
+            }))
+            with patch.object(MODULE, "_blood_counts", wraps=MODULE._blood_counts) as helper:
+                candidate = MODULE.evaluate(manifest, cli)["candidates"][0]
+                if MODULE._SCORER.is_file():
+                    helper.assert_called_once()
+            self.assertEqual([r["wer"]["wer"] for r in candidate["results"]], [1.0, 0.0])
+            self.assertEqual(candidate["summary"]["weighted_wer"], 0.01)
+            self.assertEqual(candidate["summary"]["protected_term_recall"], 1.0)
 
 
 if __name__ == "__main__":

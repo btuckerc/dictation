@@ -1,0 +1,59 @@
+namespace scorer
+
+// Upper half = distance, lower half = substitutions. Compare distance only.
+fn score(a: [u8], b: [u8]) -> u64 {
+    let unit = 4294967296u64
+    let n = b.len / 4
+    let cells = Vec.filled(n+1, 0u64)
+    let row = cells.view_of_mut()
+    for j in 0..n { row[j+1] = (j+1)*unit }
+    for i in 0..a.len/4 {
+        let word = std.bytes.load_u32_le(a, i*4)
+        let diag = row[0]
+        let left = (i+1)*unit
+        row[0] = left
+        for j in 0..n {
+            let above = row[j+1]
+            let best = diag
+            if word != std.bytes.load_u32_le(b, j*4) { best += unit+1 }
+            // Strict improvements keep diagonal, then deletion, then insertion.
+            if (above+unit)/unit < best/unit { best = above+unit }
+            if (left+unit)/unit < best/unit { best = left+unit }
+            diag = above
+            left = best
+            row[j+1] = best
+        }
+    }
+    row[n]
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut buf, 65536)? > 0 {
+        input.push_bytes(buf.view_of())
+        buf.clear()
+    }
+    let data = input.view_of()
+    let pos = 0u64
+    let output = ""
+    while pos < data.len {
+        if data.len-pos < 8 { std.sys.Stdio.write_out("invalid\n")?; return }
+        let m = std.bytes.load_u32_le(data,pos).to_u64()
+        let n = std.bytes.load_u32_le(data,pos+4).to_u64()
+        pos += 8
+        let mid = pos + 4*m
+        let end = mid + 4*n
+        if end > data.len || m+n > 4294967294 { std.sys.Stdio.write_out("invalid\n")?; return }
+        let value = score(data[pos..mid], data[mid..end])
+        let cost = value / 4294967296
+        let subs = value % 4294967296
+        // dels + ins = cost - subs, and dels - ins = m - n.
+        let dels = (cost-subs+m-n)/2
+        let ins = cost-subs-dels
+        output.push("$m $n $subs $dels $ins $cost\n")
+        pos = end
+        if output.len() >= 8192 { std.sys.Stdio.write_out(output)?; output = "" }
+    }
+    std.sys.Stdio.write_out(output)?
+}
