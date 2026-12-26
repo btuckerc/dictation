@@ -17,3 +17,21 @@ a microphone or models. The first command requires only Rust and Cargo.
 cargo test --locked
 cargo test --locked --features blood-fft
 ```
+
+For a one-off run with Python 3, use these commands from the repository root.
+The second command also requires Blood 0.0.23 on PATH.
+
+```sh
+bun run test:spectrum:temp --offline
+bun run test:spectrum:temp --offline --features blood-fft
+```
+
+You can also run `python3 scripts/test_spectrum.py` with the same arguments.
+Omit `--offline` if Cargo needs to fetch dependencies. The script runs
+`cargo test --locked --lib` and forwards test filters and options. It reserves
+the manifest, output directories and Cargo configuration for isolation.
+
+Each run disables test debug info and incremental compilation and removes
+its temporary build and target directories on success or failure. Cargo's
+registry and Git caches remain available. Use the direct Cargo commands
+above for debugging or repeated runs that reuse compiled dependencies.
