@@ -1,0 +1,46 @@
+namespace spectrum
+
+// Interleaved complex values, with forward roots precomputed by the caller.
+@export("dictation_fft_forward")
+pub fn forward(mut x: [f32], roots: [f32]) -> u64 {
+    let n = x.len / 2
+    if x.len != 2*n || n < 256 || n > 2048 || (n & (n-1)) != 0 || roots.len != n { return 0 }
+    let j = 0u64
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if j > i {
+            let a = x[2*i]
+            let b = x[2*i+1]
+            x[2*i] = x[2*j]
+            x[2*i+1] = x[2*j+1]
+            x[2*j] = a
+            x[2*j+1] = b
+        }
+    }
+    let width = 2u64
+    while width <= n {
+        let step = n / width
+        let start = 0u64
+        while start < n {
+            for k in 0..(width/2) {
+                let p = 2*(start+k)
+                let q = p+width
+                let r = 2*k*step
+                let a = roots[r]*x[q] - roots[r+1]*x[q+1]
+                let b = roots[r]*x[q+1] + roots[r+1]*x[q]
+                x[q] = x[p]-a
+                x[q+1] = x[p+1]-b
+                x[p] += a
+                x[p+1] += b
+            }
+            start += width
+        }
+        width *= 2
+    }
+    1
+}

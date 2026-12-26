@@ -1,0 +1,14 @@
+[package]
+name = "dictation-visualizer-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../src/audio_toolkit/audio/visualizer.rs"
+
+[features]
+blood-fft = []
+
+[dependencies]
+rustfft = "=6.4.1"

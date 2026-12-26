@@ -1,3 +1,7 @@
+#[cfg(feature = "blood-fft")]
+#[path = "blood_fft.rs"]
+mod blood_fft;
+
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use std::sync::Arc;
 
@@ -32,6 +36,8 @@ const TILT_DB_PER_OCTAVE: f32 = 4.0;
 const CURVE_POWER: f32 = 0.7;
 
 pub struct AudioVisualiser {
+    #[cfg(feature = "blood-fft")]
+    blood: Option<blood_fft::Spectrum>,
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
     bucket_ranges: Vec<(usize, usize)>,
@@ -99,6 +105,8 @@ impl AudioVisualiser {
         }
 
         Self {
+            #[cfg(feature = "blood-fft")]
+            blood: blood_fft::Spectrum::new(window_size),
             fft,
             window,
             bucket_ranges,
@@ -112,6 +120,17 @@ impl AudioVisualiser {
             window_size,
             buckets,
         }
+    }
+
+    fn transform(&mut self) {
+        #[cfg(feature = "blood-fft")]
+        if let Some(plan) = &mut self.blood {
+            if plan.process(&mut self.fft_input) {
+                return;
+            }
+            self.blood = None;
+        }
+        self.fft.process(&mut self.fft_input);
     }
 
     pub fn feed(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
@@ -142,7 +161,7 @@ impl AudioVisualiser {
         self.window_rms = (power / self.window_size as f32).sqrt();
 
         // Perform FFT
-        self.fft.process(&mut self.fft_input);
+        self.transform();
 
         // Bucket levels in dB (tilt-compensated). Unusable buckets stay at
         // -inf so they neither drive the reference nor draw.
@@ -233,6 +252,44 @@ mod tests {
 
     const RATE: u32 = 48_000;
     const WINDOW: usize = 2048;
+
+    #[cfg(feature = "blood-fft")]
+    #[test]
+    fn blood_matches_rust_on_recorder_threads() {
+        std::thread::scope(|scope| {
+            for n in [256, 512, 1024, 2048] {
+                let mut vis = AudioVisualiser::new(RATE, n, 16, 150.0, 8000.0);
+                scope.spawn(move || {
+                    let mut reference = AudioVisualiser::new(RATE, n, 16, 150.0, 8000.0);
+                    reference.blood = None;
+                    for frame in voice(-32.0, 4).chunks_exact(n) {
+                        let actual = vis.feed(frame).unwrap();
+                        let expected = reference.feed(frame).unwrap();
+                        assert!(vis.blood.is_some(), "unexpected fallback for {n}");
+                        for (a, b) in actual.iter().zip(expected) {
+                            assert!((a - b).abs() < 1e-4, "{n}: {a} vs {b}");
+                        }
+                        for (a, b) in vis.fft_input.iter().zip(&reference.fft_input) {
+                            assert!((*a - *b).norm() < 1e-4, "{n}: {a} vs {b}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "blood-fft")]
+    #[test]
+    fn unsupported_window_and_rejected_plan_use_rust() {
+        let mut vis = AudioVisualiser::new(RATE, 768, 16, 150.0, 8000.0);
+        assert!(vis.blood.is_none());
+        let signal = voice(-24.0, 1);
+        let expected = vis.feed(&signal).unwrap();
+        vis.reset();
+        vis.blood = blood_fft::Spectrum::new(512);
+        assert_eq!(vis.feed(&signal).unwrap(), expected);
+        assert!(vis.blood.is_none());
+    }
 
     fn visualiser() -> AudioVisualiser {
         AudioVisualiser::new(RATE, WINDOW, 16, 150.0, 8000.0)
