@@ -36,6 +36,15 @@ def word_error_counts(reference: str, hypothesis: str) -> dict[str, int]:
 
 
 def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
+    # The diagonal wins every trailing match, including ties. Removing
+    # equal prefixes instead could change the reported edit breakdown.
+    m, n = len(ref), len(hyp)
+    end_ref, end_hyp = m, n
+    while end_ref and end_hyp and ref[end_ref - 1] == hyp[end_hyp - 1]:
+        end_ref -= 1
+        end_hyp -= 1
+    if end_ref != m:
+        ref, hyp = ref[:end_ref], hyp[:end_hyp]
     # Each cell is (cost, substitutions, deletions, insertions). Keeping all
     # counters in the DP state avoids inferring counts from the final cost.
     previous = [(j, 0, 0, j) for j in range(len(hyp) + 1)]
@@ -55,8 +64,8 @@ def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
         previous = current
     distance, substitutions, deletions, insertions = previous[-1]
     return {
-        "reference_words": len(ref),
-        "hypothesis_words": len(hyp),
+        "reference_words": m,
+        "hypothesis_words": n,
         "substitutions": substitutions,
         "deletions": deletions,
         "insertions": insertions,

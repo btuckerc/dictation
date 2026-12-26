@@ -3,11 +3,17 @@ namespace scorer
 // Upper half = distance, lower half = substitutions. Compare distance only.
 fn score(a: [u8], b: [u8]) -> u64 {
     let unit = 4294967296u64
+    // Identical trailing words follow the preferred diagonal at no cost.
+    let m = a.len / 4
     let n = b.len / 4
+    while m > 0 && n > 0 && std.bytes.load_u32_le(a,(m-1)*4) == std.bytes.load_u32_le(b,(n-1)*4) {
+        m -= 1
+        n -= 1
+    }
     let cells = Vec.filled(n+1, 0u64)
     let row = cells.view_of_mut()
     for j in 0..n { row[j+1] = (j+1)*unit }
-    for i in 0..a.len/4 {
+    for i in 0..m {
         let word = std.bytes.load_u32_le(a, i*4)
         let diag = row[0]
         let left = (i+1)*unit

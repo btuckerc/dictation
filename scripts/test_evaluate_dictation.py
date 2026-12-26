@@ -66,6 +66,17 @@ class EvaluationMetricsTests(unittest.TestCase):
 
 
 class BatchScoringTests(unittest.TestCase):
+    def test_common_suffix_keeps_lengths_and_tie_order(self):
+        suffix = " Straße 東京" * 2000
+        reference = "a b" + suffix
+        hypothesis = "b a" + suffix.casefold()
+        expected = dict(reference_words=4002, hypothesis_words=4002, substitutions=2,
+                        deletions=0, insertions=0, errors=2)
+        self.assertEqual(MODULE.word_error_counts(reference, hypothesis), expected)
+        if MODULE._SCORER.is_file():
+            self.assertEqual(MODULE._blood_counts([(MODULE.tokenize(reference), MODULE.tokenize(hypothesis))]),
+                             [expected])
+
     def test_small_and_oversized_batches_skip_helper(self):
         rows = [{"reference": "a b", "raw_transcript": "b a"}]
         with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(MODULE, "_blood_counts") as helper:
