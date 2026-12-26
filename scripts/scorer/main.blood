@@ -10,6 +10,14 @@ fn score(a: [u8], b: [u8]) -> u64 {
         m -= 1
         n -= 1
     }
+    // Try the band only on long, similar lengths. A miss needs the full
+    // matrix to recover the exact distance and preferred edit breakdown.
+    let limit = 32u64
+    if m >= 128 && n >= 128 && m <= n+limit && n <= m+limit {
+        let result = bounded_score(a, b, m, n, limit)
+        if result/unit <= limit { return result }
+    }
+
     let cells = Vec.filled(n+1, 0u64)
     let row = cells.view_of_mut()
     for j in 0..n { row[j+1] = (j+1)*unit }
@@ -29,6 +37,45 @@ fn score(a: [u8], b: [u8]) -> u64 {
             left = best
             row[j+1] = best
         }
+    }
+    row[n]
+}
+
+// Only insertions and deletions change displacement, so all paths costing
+// at most k stay inside this band, including every tie for the best score.
+fn bounded_score(a: [u8], b: [u8], m: u64, n: u64, k: u64) -> u64 {
+    let unit = 4294967296u64
+    let unreachable = (k+1)*unit
+    // New columns enter from the right with an unreachable value. At the
+    // left edge only the diagonal may still use the previous row's start.
+    let cells = Vec.filled(n+1, unreachable)
+    let row = cells.view_of_mut()
+    for j in 0..(k+1) { row[j] = j*unit }
+    for i in 1..(m+1) {
+        let start = 1u64
+        if i > k { start = i-k }
+        let end = i+k
+        if end > n { end = n }
+        let diag = row[start-1]
+        let left = unreachable
+        if i <= k { left = i*unit }
+        let word = std.bytes.load_u32_le(a, (i-1)*4)
+        let cheapest = unreachable
+        for j in start..(end+1) {
+            let above = row[j]
+            let best = diag
+            if word != std.bytes.load_u32_le(b, (j-1)*4) { best += unit+1 }
+            // Strict improvements keep diagonal, then deletion, then insertion.
+            if (above+unit)/unit < best/unit { best = above+unit }
+            if (left+unit)/unit < best/unit { best = left+unit }
+            diag = above
+            left = best
+            row[j] = best
+            if best < cheapest { cheapest = best }
+        }
+        row[0] = i*unit
+        // Every qualifying path must cross this row at cost <= k.
+        if cheapest >= unreachable { return unreachable }
     }
     row[n]
 }
