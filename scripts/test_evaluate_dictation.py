@@ -19,6 +19,12 @@ class EvaluationMetricsTests(unittest.TestCase):
     def test_tokenization_normalizes_case_and_punctuation_but_keeps_identifiers(self):
         self.assertEqual(MODULE.tokenize("Use AbortController, OAuth's URL."), ["use", "abortcontroller", "oauth's", "url"])
 
+    def test_unicode_casefold_and_word_boundaries(self):
+        self.assertEqual(
+            MODULE.tokenize("Straße_Ω O’Brien's 42 / 你好！"),
+            ["strasse", "ω", "o’brien's", "42", "你好"],
+        )
+
     def test_wer_counts_substitution_and_deletion(self):
         counts = MODULE.normalized_wer("alpha beta gamma", "alpha delta")
         self.assertEqual(counts["substitutions"], 1)

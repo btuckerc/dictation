@@ -45,3 +45,18 @@ class BloodScorerTests(unittest.TestCase):
             pairs.extend([(words, shifted), (shifted, words)])
         pairs.extend([(words, words), ([], words), (words, []), ([], [])])
         self.assert_parity(pairs)
+
+    def test_displacement_limits_and_wider_retry(self):
+        words = list(map(str, range(512)))
+        # A displacement of 16 followed by a return to zero costs 32.
+        shifted = ["extra"] * 16 + words[:-16]
+        pairs = [(words, shifted), (shifted, words)]
+        for gap in (33, 255, 256, 257):
+            tail = words[:-gap] + ["different"] * gap
+            longer = words + ["extra"] * gap
+            pairs.extend([(words, tail), (words, longer), (longer, words)])
+        # Repeated insertions exercise the lookahead in both directions.
+        edits = [value for i, word in enumerate(words)
+                 for value in ([word, "extra"] if i % 10 == 1 else [word])]
+        pairs.extend([(words, edits), (edits, words)])
+        self.assert_parity(pairs)

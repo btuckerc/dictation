@@ -10,12 +10,25 @@ fn score(a: [u8], b: [u8]) -> u64 {
         m -= 1
         n -= 1
     }
-    // Try the band only on long, similar lengths. A miss needs the full
-    // matrix to recover the exact distance and preferred edit breakdown.
+    // A wider retry pays for itself only on longer transcripts. Each
+    // successful band recovers the same preferred edits as the full matrix.
     let limit = 32u64
     if m >= 128 && n >= 128 && m <= n+limit && n <= m+limit {
         let result = bounded_score(a, b, m, n, limit)
         if result/unit <= limit { return result }
+    }
+
+    if m >= 512 && n >= 512 {
+        // Only retry when a concrete edit script guarantees the band fits.
+        // The bound controls the width, never the reported edits.
+        let budget = if m < n { m/2 } else { n/2 }
+        if m <= n+budget && n <= m+budget {
+            let width = edit_bound(a, b, m, n, budget)
+            if width <= budget {
+                let result = bounded_score(a, b, m, n, width)
+                if result/unit <= width { return result }
+            }
+        }
     }
 
     let cells = Vec.filled(n+1, 0u64)
@@ -41,24 +54,54 @@ fn score(a: [u8], b: [u8]) -> u64 {
     row[n]
 }
 
+// Count a valid (possibly suboptimal) edit script. Look ahead one word
+// to resynchronize after isolated insertions and deletions. When neither
+// side can resynchronize immediately, substitute. Stop on dense edits.
+fn edit_bound(a: [u8], b: [u8], m: u64, n: u64, budget: u64) -> u64 {
+    let i = 0u64
+    let j = 0u64
+    let cost = 0u64
+    while i < m && j < n {
+        let x = std.bytes.load_u32_le(a, i*4)
+        let y = std.bytes.load_u32_le(b, j*4)
+        if x != y {
+            cost += 1
+            if cost > budget { return cost }
+            if i+1 < m && std.bytes.load_u32_le(a, (i+1)*4) == y {
+                i += 1
+            } else if j+1 < n && std.bytes.load_u32_le(b, (j+1)*4) == x {
+                j += 1
+            }
+        }
+        i += 1
+        j += 1
+    }
+    cost + (m-i) + (n-j)
+}
+
 // Only insertions and deletions change displacement, so all paths costing
 // at most k stay inside this band, including every tie for the best score.
 fn bounded_score(a: [u8], b: [u8], m: u64, n: u64, k: u64) -> u64 {
     let unit = 4294967296u64
     let unreachable = (k+1)*unit
+    // A path reaching (i,j) must pay for both the current displacement
+    // and the remaining length difference. Thus |i-j| + |m-n-i+j| <= k
+    // on every qualifying path, including ties. The caller bounds |m-n|.
+    let below = (k+m-n)/2
+    let upper = (k+n-m)/2
     // New columns enter from the right with an unreachable value. At the
     // left edge only the diagonal may still use the previous row's start.
     let cells = Vec.filled(n+1, unreachable)
     let row = cells.view_of_mut()
-    for j in 0..(k+1) { row[j] = j*unit }
+    for j in 0..(upper+1) { row[j] = j*unit }
     for i in 1..(m+1) {
         let start = 1u64
-        if i > k { start = i-k }
-        let end = i+k
+        if i > below { start = i-below }
+        let end = i+upper
         if end > n { end = n }
         let diag = row[start-1]
         let left = unreachable
-        if i <= k { left = i*unit }
+        if i <= below { left = i*unit }
         let word = std.bytes.load_u32_le(a, (i-1)*4)
         let cheapest = unreachable
         for j in start..(end+1) {

@@ -18,3 +18,13 @@ The private stdin protocol repeats two little-endian u32 word counts followed
 by the reference and hypothesis u32 IDs. IDs are local to each pair. Each
 stdout line returns both lengths, substitutions, deletions, insertions and
 total errors in that order. Equal costs prefer diagonal, deletion, insertion.
+
+The scorer skips cells where reaching the current word offset and then
+the final offset would require more edits than the search limit. It first
+tries 32 edits for similar lengths of at least 128 words. For pairs with
+at least 512 words left on both sides, a greedy alignment can supply a
+larger upper bound up to half the shorter length. This alignment only
+limits the search. Dynamic programming still selects the exact edit counts
+and falls back to the full matrix when needed. Run
+`python3 -m unittest scripts/test_blood_scorer.py` after building to compare
+native counts against Python.

@@ -27,7 +27,10 @@ IDENTIFIER_CHAR_RE = r"A-Za-z0-9_/"
 
 def tokenize(text: str) -> list[str]:
     """Return case-folded word tokens while retaining identifier spelling."""
-    return [match.group(0).casefold() for match in WORD_RE.finditer(text)]
+    words = WORD_RE.findall(text)
+    for index, word in enumerate(words):
+        words[index] = word.casefold()
+    return words
 
 
 def word_error_counts(reference: str, hypothesis: str) -> dict[str, int]:
