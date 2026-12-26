@@ -43,26 +43,33 @@ def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
     while end_ref and end_hyp and ref[end_ref - 1] == hyp[end_hyp - 1]:
         end_ref -= 1
         end_hyp -= 1
-    if end_ref != m:
-        ref, hyp = ref[:end_ref], hyp[:end_hyp]
-    # Each cell is (cost, substitutions, deletions, insertions). Keeping all
-    # counters in the DP state avoids inferring counts from the final cost.
-    previous = [(j, 0, 0, j) for j in range(len(hyp) + 1)]
-    for i, ref_word in enumerate(ref, 1):
-        current = [(i, 0, i, 0)] + [(0, 0, 0, 0)] * len(hyp)
-        for j, hyp_word in enumerate(hyp, 1):
-            deletion = (previous[j][0] + 1, previous[j][1], previous[j][2] + 1, previous[j][3])
-            insertion = (current[j - 1][0] + 1, current[j - 1][1], current[j - 1][2], current[j - 1][3] + 1)
-            substitution = (
-                previous[j - 1][0] + (ref_word != hyp_word),
-                previous[j - 1][1] + (ref_word != hyp_word),
-                previous[j - 1][2],
-                previous[j - 1][3],
-            )
-            # Stable tie order: substitution/match, deletion, insertion.
-            current[j] = min((substitution, deletion, insertion), key=lambda state: state[0])
-        previous = current
-    distance, substitutions, deletions, insertions = previous[-1]
+
+    # Pack distance * stride + substitutions. The substitution count
+    # cannot exceed the shorter remaining length, so it stays below stride.
+    stride = end_ref + end_hyp + 1
+    row = [j * stride for j in range(end_hyp + 1)]
+    for i in range(end_ref):
+        ref_word = ref[i]
+        diagonal = row[0]
+        left = row[0] = (i + 1) * stride
+        for j in range(end_hyp):
+            above = row[j + 1]
+            best = diagonal if ref_word == hyp[j] else diagonal + stride + 1
+            # Compare distances only. Strict improvements preserve the tie
+            # order of diagonal, deletion, insertion.
+            if above // stride + 1 < best // stride:
+                best = above + stride
+            if left // stride + 1 < best // stride:
+                best = left + stride
+            diagonal = above
+            left = row[j + 1] = best
+
+    distance, substitutions = divmod(row[-1], stride)
+    # Deletions plus insertions account for the remaining errors, and
+    # deletions minus insertions equal the original length difference.
+    indels = distance - substitutions
+    deletions = (indels + m - n) // 2
+    insertions = indels - deletions
     return {
         "reference_words": m,
         "hypothesis_words": n,
