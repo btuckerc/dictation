@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from array import array
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -47,27 +48,25 @@ def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
         end_ref -= 1
         end_hyp -= 1
 
-    # Pack distance * stride + substitutions. The substitution count
-    # cannot exceed the shorter remaining length, so it stays below stride.
-    stride = end_ref + end_hyp + 1
-    row = [j * stride for j in range(end_hyp + 1)]
-    for i in range(end_ref):
-        ref_word = ref[i]
-        diagonal = row[0]
-        left = row[0] = (i + 1) * stride
-        for j in range(end_hyp):
-            above = row[j + 1]
-            best = diagonal if ref_word == hyp[j] else diagonal + stride + 1
-            # Compare distances only. Strict improvements preserve the tie
-            # order of diagonal, deletion, insertion.
-            if above // stride + 1 < best // stride:
-                best = above + stride
-            if left // stride + 1 < best // stride:
-                best = left + stride
-            diagonal = above
-            left = row[j + 1] = best
-
-    distance, substitutions = divmod(row[-1], stride)
+    if not end_ref or not end_hyp:
+        distance, substitutions = end_ref + end_hyp, 0
+    elif end_ref == end_hyp == 1:
+        # A matching pair would already have been trimmed.
+        distance = substitutions = 1
+    elif end_hyp == 1 or end_ref == 1:
+        # Search only the remaining prefix. A single word either matches
+        # once or needs one substitution.
+        try:
+            if end_hyp == 1:
+                ref.index(hyp[0], 0, end_ref)
+            else:
+                hyp.index(ref[0], 0, end_hyp)
+            substitutions = 0
+        except ValueError:
+            substitutions = 1
+        distance = end_ref + end_hyp - 2 + substitutions
+    else:
+        distance, substitutions = _alignment(ref, hyp, end_ref, end_hyp)
     # Deletions plus insertions account for the remaining errors, and
     # deletions minus insertions equal the original length difference.
     indels = distance - substitutions
@@ -81,6 +80,65 @@ def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
         "insertions": insertions,
         "errors": distance,
     }
+
+
+def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tuple[int, int]:
+    """Return distance and substitutions for the untrimmed portions."""
+    # Substituting at mismatches and appending or deleting the remainder
+    # is one valid alignment. Every optimal path must reach its current
+    # word offset and then the final offset within that many edits.
+    below, upper = end_ref, end_hyp
+    if end_ref >= 24 and end_hyp >= 24:
+        limit = abs(end_ref - end_hyp) + sum(
+            ref[i] != hyp[i] for i in range(min(end_ref, end_hyp))
+        )
+        below = (limit + end_ref - end_hyp) // 2
+        upper = (limit + end_hyp - end_ref) // 2
+
+    unreachable = end_ref + end_hyp + 1
+    if end_hyp >= 256:
+        # Large rows would otherwise keep two Python integers per cell.
+        distances = array("Q", [unreachable]) * (end_hyp + 1)
+        subs = array("Q", [0]) * (end_hyp + 1)
+        for j in range(upper + 1):
+            distances[j] = j
+    else:
+        distances = list(range(upper + 1))
+        if upper < end_hyp:
+            distances.extend([unreachable] * (end_hyp - upper))
+        subs = [0] * (end_hyp + 1)
+    columns = range(1, end_hyp + 1)
+    banded = below < end_ref or upper < end_hyp
+    for i in range(end_ref):
+        word = ref[i]
+        if banded:
+            first = max(0, i - below)
+            last = min(end_hyp, i + upper + 1)
+            columns = range(first + 1, last + 1)
+            diagonal, diag_subs = distances[first], subs[first]
+            left = i + 1 if i < below else unreachable
+            distances[0] = left
+        else:
+            diagonal, diag_subs = i, 0
+            left = i + 1
+        left_subs = 0
+        for j in columns:
+            above = distances[j]
+            # A match always takes the diagonal. On a mismatch all
+            # parents add one error. Ties prefer diagonal, then deletion.
+            if word == hyp[j - 1]:
+                best, count = diagonal, diag_subs
+            elif diagonal <= above and diagonal <= left:
+                best, count = diagonal + 1, diag_subs + 1
+            elif above <= left:
+                best, count = above + 1, subs[j]
+            else:
+                best, count = left + 1, left_subs
+            diagonal, diag_subs = above, subs[j]
+            left = distances[j] = best
+            left_subs = subs[j] = count
+
+    return distances[-1], subs[-1]
 
 
 def normalized_wer(reference: str, hypothesis: str) -> dict[str, Any]:

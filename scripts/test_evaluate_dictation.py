@@ -83,6 +83,26 @@ class BatchScoringTests(unittest.TestCase):
             self.assertEqual(MODULE._blood_counts([(MODULE.tokenize(reference), MODULE.tokenize(hypothesis))]),
                              [expected])
 
+    def test_fallback_alignment_edges(self):
+        for size in (23, 24, 25, 255, 256, 257):
+            words = list(map(str, range(size)))
+            for ref, hyp, subs, dels, ins in (
+                (words, words[:-1] + ["x"], 1, 0, 0),
+                (words, words[1:] + ["x"], 0, 1, 1),
+                (words, ["x"] + words[:-1] + ["y"], 1, 0, 1),
+                (words, words[:-2] + words[-2:][::-1], 2, 0, 0),
+                (words, ["x"] * size, size, 0, 0),
+                (words, [words[0]], 0, size - 1, 0),
+                (words, ["x"], 1, size - 1, 0),
+            ):
+                for a, b, d, i in ((ref, hyp, dels, ins), (hyp, ref, ins, dels)):
+                    with self.subTest(size=size, first=a[0], last=b[-1]):
+                        self.assertEqual(
+                            MODULE._counts(a, b),
+                            dict(reference_words=len(a), hypothesis_words=len(b),
+                                 substitutions=subs, deletions=d, insertions=i, errors=subs + d + i),
+                        )
+
     def test_small_and_oversized_batches_skip_helper(self):
         rows = [{"reference": "a b", "raw_transcript": "b a"}]
         with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(MODULE, "_blood_counts") as helper:

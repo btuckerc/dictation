@@ -28,3 +28,7 @@ limits the search. Dynamic programming still selects the exact edit counts
 and falls back to the full matrix when needed. Run
 `python3 -m unittest scripts/test_blood_scorer.py` after building to compare
 native counts against Python.
+
+The Python fallback also bounds its search. It uses the cost of replacing
+mismatched words in place and then adjusting the length. For long rows
+it stores distances and substitution counts in fixed-width arrays.
