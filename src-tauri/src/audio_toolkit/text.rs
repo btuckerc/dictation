@@ -1,7 +1,11 @@
-use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use strsim::levenshtein;
+
+mod vocabulary;
+use vocabulary::{soundex_code, Candidate};
+
+#[cfg(test)]
+mod vocabulary_tests;
 
 /// Builds an n-gram string by cleaning and concatenating words
 ///
@@ -25,6 +29,7 @@ fn build_match_key(word: &str) -> String {
 struct CustomWordMatchKey {
     word_index: usize,
     key: String,
+    soundex: Option<u32>,
 }
 
 fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWordMatchKey> {
@@ -38,6 +43,7 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
     if is_supported_fuzzy_key(&primary_key) {
         keys.push(CustomWordMatchKey {
             word_index,
+            soundex: soundex_code(&primary_key),
             key: primary_key.clone(),
         });
     }
@@ -47,6 +53,7 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
         if is_supported_fuzzy_key(&expanded_key) && expanded_key != primary_key {
             keys.push(CustomWordMatchKey {
                 word_index,
+                soundex: soundex_code(&expanded_key),
                 key: expanded_key,
             });
         }
@@ -59,14 +66,10 @@ fn is_supported_fuzzy_key(key: &str) -> bool {
     !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn supports_soundex(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphabetic())
-}
-
 /// Finds the best matching custom word for a candidate string
 ///
 /// Uses Levenshtein distance and Soundex phonetic matching to find
-/// the best match above the given threshold.
+/// the best match below the given threshold.
 ///
 /// # Arguments
 /// * `candidate` - The cleaned/lowercased candidate string to match
@@ -82,9 +85,7 @@ fn find_best_match<'a>(
     custom_word_match_keys: &[CustomWordMatchKey],
     threshold: f64,
 ) -> Option<(&'a String, f64)> {
-    if !is_supported_fuzzy_key(candidate) || candidate.chars().count() > 50 {
-        return None;
-    }
+    let pattern = Candidate::new(candidate)?;
 
     let mut best_match: Option<&String> = None;
     let mut best_score = f64::MAX;
@@ -92,7 +93,7 @@ fn find_best_match<'a>(
     // Supported keys are ASCII. Compute candidate properties once per
     // n-gram, and skip edit distance when even the best score cannot win.
     let candidate_len = candidate.len();
-    let phonetic = supports_soundex(candidate);
+    let phonetic = soundex_code(candidate);
     for custom_word_key in custom_word_match_keys {
         // Skip if lengths are too different (optimization + prevents over-matching)
         // Use percentage-based check: max 25% length difference (prevents n-grams from
@@ -108,30 +109,14 @@ fn find_best_match<'a>(
         if candidate == custom_word_key.key && threshold > 0.0 {
             return Some((&custom_words[custom_word_key.word_index], 0.0));
         }
-        let minimum = (len_diff / max_len) * if phonetic { 0.3 } else { 1.0 };
+        // Numeric keys never receive a phonetic boost.
+        let phonetic_match = phonetic.is_some() && phonetic == custom_word_key.soundex;
+        let weight = if phonetic_match { 0.3 } else { 1.0 };
+        let minimum = (len_diff / max_len) * weight;
         if minimum >= threshold || minimum >= best_score {
             continue;
         }
-        // Calculate Levenshtein distance (normalized by length)
-        let levenshtein_dist = levenshtein(candidate, &custom_word_key.key);
-        let levenshtein_score = if max_len > 0.0 {
-            levenshtein_dist as f64 / max_len
-        } else {
-            1.0
-        };
-
-        // Soundex is an English/ASCII phonetic algorithm. Numeric terms can
-        // still use edit distance, but must not receive a phonetic boost.
-        let phonetic_match = phonetic
-            && supports_soundex(&custom_word_key.key)
-            && soundex(candidate, &custom_word_key.key);
-
-        // Combine scores: favor phonetic matches, but also consider string similarity
-        let combined_score = if phonetic_match {
-            levenshtein_score * 0.3 // Give significant boost to phonetic matches
-        } else {
-            levenshtein_score
-        };
+        let combined_score = (pattern.distance(&custom_word_key.key) as f64 / max_len) * weight;
 
         // Accept if the score is good enough (configurable threshold)
         if combined_score < threshold && combined_score < best_score {
@@ -154,7 +139,7 @@ fn find_best_match<'a>(
 /// # Arguments
 /// * `text` - The input text to correct
 /// * `custom_words` - List of custom words to match against
-/// * `threshold` - Maximum similarity score to accept (0.0 = exact match, 1.0 = any match)
+/// * `threshold` - Maximum similarity score to accept (exclusive, so 0.0 disables matching)
 ///
 /// # Returns
 /// The corrected text with custom words applied

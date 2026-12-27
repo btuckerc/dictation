@@ -1,0 +1,93 @@
+use super::*;
+use natural::phonetics::soundex;
+use strsim::levenshtein;
+
+fn check_pair(candidate: &str, key: &str) {
+    let distance = levenshtein(candidate, key);
+    assert_eq!(
+        Candidate::new(candidate).unwrap().distance(key),
+        distance,
+        "{candidate} vs {key}"
+    );
+    let phonetic = [candidate, key]
+        .iter()
+        .all(|word| word.bytes().all(|b| b.is_ascii_alphabetic()))
+        && soundex(candidate, key);
+    assert_eq!(
+        soundex_code(candidate).is_some_and(|code| Some(code) == soundex_code(key)),
+        phonetic,
+        "{candidate} vs {key}"
+    );
+
+    // Reference score without any early exits or lower-bound pruning.
+    let longest = candidate.len().max(key.len()) as f64;
+    let allowed = candidate.len().abs_diff(key.len()) as f64 <= (0.25 * longest).max(2.0);
+    let score = distance as f64 / longest * if phonetic { 0.3 } else { 1.0 };
+    let words = [key.to_string()];
+    let keys = build_custom_word_match_keys(key, 0);
+    for threshold in [0.0, 0.18, score, 1.1] {
+        assert_eq!(
+            find_best_match(candidate, &words, &keys, threshold),
+            (allowed && score < threshold).then_some((&words[0], score)),
+            "{candidate} vs {key} at {threshold}"
+        );
+    }
+}
+
+#[test]
+fn matches_reference_for_generated_pairs() {
+    let mut seed = 81u32;
+    let mut generate = |len: usize, alphabet: u8| -> String {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (seed >> 24) as u8 % alphabet;
+                if n < 26 {
+                    (b'a' + n) as char
+                } else {
+                    (b'0' + (n - 26)) as char
+                }
+            })
+            .collect()
+    };
+    for i in 0..10_000 {
+        let alphabet = [26, 36, 3][i % 3];
+        let candidate = generate(1 + i % 50, alphabet);
+        let key = generate(1 + (i * 7 / 19) % 66, alphabet);
+        check_pair(&candidate, &key);
+    }
+}
+
+#[test]
+fn candidate_limit_does_not_limit_dictionary_keys() {
+    for invalid in ["", "café", "東京", &"a".repeat(51), &"a".repeat(65)] {
+        let words = [invalid.to_string()];
+        let keys = build_custom_word_match_keys(invalid, 0);
+        assert_eq!(find_best_match(invalid, &words, &keys, 1.0), None);
+    }
+    for len in [1, 2, 31, 32, 49, 50] {
+        for other in [1, 37, 38, 50, 63, 64, 65, 66, 67, 128] {
+            check_pair(&"a".repeat(len), &"a".repeat(other));
+            check_pair(&"a".repeat(len), &"b".repeat(other));
+        }
+    }
+}
+
+#[test]
+fn soundex_runs_padding_and_digit_exclusions_match_natural() {
+    for a in [
+        "a", "ab", "abb", "abwb", "abhb", "abab", "bb", "b", "abcl", "abclr", "abclr1", "abclr2",
+    ] {
+        for b in ["a", "ab", "abab", "b", "bb", "abcl", "abclr1"] {
+            check_pair(a, b);
+        }
+    }
+}
+
+#[test]
+fn ties_keep_dictionary_order_and_exact_matches_require_positive_threshold() {
+    let words = ["Cat".to_string(), "Cut".to_string(), "C-AT".to_string()];
+    assert_eq!(apply_custom_words("cot", &words, 0.18), "Cat");
+    assert_eq!(apply_custom_words("cat", &words, 0.0), "cat");
+    assert_eq!(apply_custom_words("cat", &words, f64::MIN_POSITIVE), "Cat");
+}
