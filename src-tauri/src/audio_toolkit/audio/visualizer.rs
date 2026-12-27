@@ -47,7 +47,9 @@ pub struct AudioVisualiser {
     release_per_frame_db: f32,
     ambient_rms: f32,
     window_rms: f32,
-    buffer: Vec<f32>,
+    // Between transforms, the real components hold a partial window.
+    scratch: Vec<Complex32>,
+    pending: usize,
     window_size: usize,
     buckets: usize,
 }
@@ -107,6 +109,7 @@ impl AudioVisualiser {
         Self {
             #[cfg(feature = "blood-fft")]
             blood: blood_fft::Spectrum::new(window_size),
+            scratch: vec![Complex32::default(); window_size.max(fft.get_inplace_scratch_len())],
             fft,
             window,
             bucket_ranges,
@@ -116,7 +119,7 @@ impl AudioVisualiser {
             release_per_frame_db: RELEASE_DB_PER_SEC * window_size as f32 / sample_rate as f32,
             ambient_rms: 0.0,
             window_rms: 0.0,
-            buffer: Vec::with_capacity(window_size * 2),
+            pending: 0,
             window_size,
             buckets,
         }
@@ -130,60 +133,54 @@ impl AudioVisualiser {
             }
             self.blood = None;
         }
-        self.fft.process(&mut self.fft_input);
+        self.fft
+            .process_with_scratch(&mut self.fft_input, &mut self.scratch);
     }
 
     pub fn feed(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
-        // Add new samples to buffer
-        self.buffer.extend_from_slice(samples);
-
-        // Only process if we have enough samples
-        if self.buffer.len() < self.window_size {
+        let n = self.window_size;
+        if samples.len() < n - self.pending {
+            for (slot, &sample) in self.scratch[self.pending..].iter_mut().zip(samples) {
+                *slot = Complex32::new(sample, 0.0);
+            }
+            self.pending += samples.len();
             return None;
         }
 
-        // A drain can span multiple windows. Display the most recent
-        // audio, matching the latest VAD decision for this chunk.
-        let window_samples = &self.buffer[self.buffer.len() - self.window_size..];
-
-        // Remove DC component
-        let mean = window_samples.iter().sum::<f32>() / self.window_size as f32;
-
-        // Measure the same DC-free window used for the spectrum.
-        let mut power = 0.0;
-        for (i, &sample) in window_samples.iter().enumerate() {
-            let centered = sample - mean;
-            power += centered * centered;
-            let windowed_sample = centered * self.window[i];
-            self.fft_input[i] = Complex32::new(windowed_sample, 0.0);
-        }
-
-        self.window_rms = (power / self.window_size as f32).sqrt();
-
-        // Perform FFT
-        self.transform();
-
-        // Bucket levels in dB (tilt-compensated). Unusable buckets stay at
-        // -inf so they neither drive the reference nor draw.
+        // Keep only the most recent window, matching the latest VAD decision.
+        // A full drain needs no copy. The FFT may overwrite scratch once the
+        // partial prefix has been consumed.
+        let samples = &samples[samples.len().saturating_sub(n)..];
+        let prefix = &self.scratch[self.pending - (n - samples.len())..self.pending];
+        self.pending = 0;
+        let window = prefix.iter().map(|x| x.re).chain(samples.iter().copied());
         let mut buckets = vec![f32::NEG_INFINITY; self.buckets];
-
-        for (bucket_idx, &(start_bin, end_bin)) in self.bucket_ranges.iter().enumerate() {
-            if start_bin >= end_bin || end_bin > self.fft_input.len() / 2 {
-                continue;
+        // Most frames can rule out silence on the first sample. Reduce
+        // the rest in parallel, ignoring only the sign bit of +/-0.
+        let silent = window.clone().next() == Some(0.0)
+            && window.clone().fold(0u32, |bits, x| bits | x.to_bits()) & 0x7fff_ffff == 0;
+        if silent {
+            // Digital silence still releases references and updates the meter.
+            self.window_rms = 0.0;
+        } else {
+            let mean = window.sum::<f32>() / n as f32;
+            let mut power = 0.0;
+            let (saved, incoming) = self.fft_input.split_at_mut(prefix.len());
+            let (left, right) = self.window.split_at(prefix.len());
+            let mut prepare = |bin: &mut Complex32, weight: f32, sample: f32| {
+                let centered = sample - mean;
+                power += centered * centered;
+                *bin = Complex32::new(centered * weight, 0.0);
+            };
+            for ((bin, &weight), x) in saved.iter_mut().zip(left).zip(prefix) {
+                prepare(bin, weight, x.re);
             }
-
-            // Calculate average power in this frequency range
-            let mut power_sum = 0.0;
-            for bin_idx in start_bin..end_bin {
-                power_sum += self.fft_input[bin_idx].norm_sqr();
+            for ((bin, &weight), &x) in incoming.iter_mut().zip(right).zip(samples) {
+                prepare(bin, weight, x);
             }
-
-            let avg_power = power_sum / (end_bin - start_bin) as f32;
-            if avg_power <= 1e-12 {
-                continue;
-            }
-            buckets[bucket_idx] = 20.0 * (avg_power.sqrt() / self.window_size as f32).log10()
-                + self.bucket_tilt_db[bucket_idx];
+            self.window_rms = (power / n as f32).sqrt();
+            self.transform();
+            self.bucket_levels(&mut buckets);
         }
 
         // Instant attack, linear-in-dB release, never below the floor.
@@ -207,10 +204,29 @@ impl AudioVisualiser {
             buckets[i] = buckets[i] * 0.7 + buckets[i - 1] * 0.15 + buckets[i + 1] * 0.15;
         }
 
-        // Clear processed samples from buffer
-        self.buffer.clear();
-
         Some(buckets)
+    }
+
+    fn bucket_levels(&self, buckets: &mut [f32]) {
+        // Unusable buckets stay at -inf so they neither drive the reference nor draw.
+        for (bucket_idx, &(start_bin, end_bin)) in self.bucket_ranges.iter().enumerate() {
+            if start_bin >= end_bin || end_bin > self.fft_input.len() / 2 {
+                continue;
+            }
+
+            // Calculate average power in this frequency range
+            let mut power_sum = 0.0;
+            for bin_idx in start_bin..end_bin {
+                power_sum += self.fft_input[bin_idx].norm_sqr();
+            }
+
+            let avg_power = power_sum / (end_bin - start_bin) as f32;
+            if avg_power <= 1e-12 {
+                continue;
+            }
+            buckets[bucket_idx] = 20.0 * (avg_power.sqrt() / self.window_size as f32).log10()
+                + self.bucket_tilt_db[bucket_idx];
+        }
     }
 
     /// Show the start of a sound while the detector is still collecting
@@ -241,7 +257,7 @@ impl AudioVisualiser {
 
     pub fn reset(&mut self) {
         self.ambient_rms = 0.0;
-        self.buffer.clear();
+        self.pending = 0;
         self.bucket_reference_db.fill(DB_REFERENCE_FLOOR);
     }
 }
@@ -252,6 +268,72 @@ mod tests {
 
     const RATE: u32 = 48_000;
     const WINDOW: usize = 2048;
+
+    #[cfg(feature = "blood-fft")]
+    #[test]
+    fn blood_permutation_preserves_complex_inputs_at_every_size() {
+        let mut seed = 42_u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as f32 / u32::MAX as f32 - 0.5
+        };
+        for n in [256, 512, 1024, 2048] {
+            let mut plan = blood_fft::Spectrum::new(n).unwrap();
+            let mut actual: Vec<_> = (0..n).map(|_| Complex32::new(sample(), sample())).collect();
+            let mut expected = actual.clone();
+            FftPlanner::new().plan_fft_forward(n).process(&mut expected);
+            assert!(plan.process(&mut actual));
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((*a - b).norm() < 1e-4, "{n}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_drains_match_the_latest_complete_window_after_reset_and_reuse() {
+        let signal = voice(-30.0, 3);
+        for n in [256, 512, 768, 1024, 2048] {
+            let new = || AudioVisualiser::new(RATE, n, 16, 150.0, 8000.0);
+            let (mut split, mut whole) = (new(), new());
+            assert!(split.feed(&signal[..n - 1]).is_none());
+            split.reset();
+            for extra in [0, 1, n / 4, n, 2 * n] {
+                let end = n + extra;
+                assert!(split.feed(&signal[..n / 2]).is_none());
+                assert!(split.feed(&[]).is_none());
+                assert_eq!(
+                    split.meter_levels(&signal[n / 2..end], false),
+                    whole.meter_levels(&signal[extra..end], false)
+                );
+                assert_eq!(split.window_rms, whole.window_rms);
+                assert_eq!(split.bucket_reference_db, whole.bucket_reference_db);
+            }
+        }
+    }
+
+    #[test]
+    fn digital_silence_releases_peaks_and_room_level_without_masking_a_late_sound() {
+        let mut vis = visualiser();
+        vis.meter_levels(&voice(-20.0, 1), false).unwrap();
+        let references = vis.bucket_reference_db.clone();
+        let ambient = vis.ambient_rms;
+        let mut frame = vec![-0.0; WINDOW];
+        frame[0] = 0.0;
+        assert!(vis.feed(&frame[..17]).is_none());
+        let levels = vis.meter_levels(&frame[17..], false).unwrap();
+        assert_eq!(levels, vec![0.0; 16]);
+        assert_eq!(vis.window_rms, 0.0);
+        assert!(vis.ambient_rms > 0.0 && vis.ambient_rms < ambient);
+        for (now, then) in vis.bucket_reference_db.iter().zip(references) {
+            assert_eq!(
+                *now,
+                (then - vis.release_per_frame_db).max(DB_REFERENCE_FLOOR)
+            );
+        }
+        frame[WINDOW - 1] = 0.5;
+        vis.feed(&frame).unwrap();
+        assert!(vis.window_rms > 0.0);
+    }
 
     #[cfg(feature = "blood-fft")]
     #[test]

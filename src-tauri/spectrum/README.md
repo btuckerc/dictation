@@ -10,6 +10,11 @@ the static library into Cargo's output directory. Only the visualizer's
 256, 512, 1024 and 2048 sample transforms use Blood. Other sizes and
 failed calls use RustFFT. Each call registers and leaves its current thread.
 
+Both backends use the latest complete window in a drain. Partial samples
+share the RustFFT scratch buffer between transforms. An all-zero window
+skips the transform but still updates the reference levels and room noise
+estimate. Quiet nonzero input follows the normal signal path.
+
 Run from this directory to test the app's visualizer source without Tauri,
 a microphone or models. The first command requires only Rust and Cargo.
 

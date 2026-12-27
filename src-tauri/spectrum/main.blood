@@ -1,28 +1,52 @@
 namespace spectrum
 
+fn swap_pair(mut x: [f32], i: u64, j: u64) {
+    let a = x[2*i]
+    let b = x[2*i+1]
+    x[2*i] = x[2*j]
+    x[2*i+1] = x[2*j+1]
+    x[2*j] = a
+    x[2*j+1] = b
+}
+
+fn butterfly(mut x: [f32], p: u64, q: u64, re: f32, im: f32) {
+    let a = re*x[q] - im*x[q+1]
+    let b = re*x[q+1] + im*x[q]
+    x[q] = x[p]-a
+    x[q+1] = x[p+1]-b
+    x[p] += a
+    x[p+1] += b
+}
+
 // Interleaved complex values, with forward roots precomputed by the caller.
 @export("dictation_fft_forward")
 pub fn forward(mut x: [f32], roots: [f32]) -> u64 {
     let n = x.len / 2
     if x.len != 2*n || n < 256 || n > 2048 || (n & (n-1)) != 0 || roots.len != n { return 0 }
+    // Reverse the middle bits once per four indices. The two outer
+    // bits either stay 00 or 11, or exchange 01 with 10 across halves.
+    let half = n >> 1
     let j = 0u64
-    for i in 1..n {
-        let bit = n >> 1
+    for k in 0..(n/4) {
+        let i = 2*k
+        if j > i {
+            swap_pair(mut x, i, j)
+            swap_pair(mut x, half+i+1, half+j+1)
+        }
+        swap_pair(mut x, i+1, half+j)
+        let bit = n >> 2
         while (j & bit) != 0 {
             j = j ^ bit
             bit = bit >> 1
         }
         j = j ^ bit
-        if j > i {
-            let a = x[2*i]
-            let b = x[2*i+1]
-            x[2*i] = x[2*j]
-            x[2*i+1] = x[2*j+1]
-            x[2*j] = a
-            x[2*j+1] = b
-        }
     }
-    let width = 2u64
+    // Length-two butterflies all use the same root.
+    for i in 0..(n/2) {
+        let p = 4*i
+        butterfly(mut x, p, p+2, roots[0], roots[1])
+    }
+    let width = 4u64
     while width <= n {
         let step = n / width
         let start = 0u64
@@ -31,12 +55,7 @@ pub fn forward(mut x: [f32], roots: [f32]) -> u64 {
                 let p = 2*(start+k)
                 let q = p+width
                 let r = 2*k*step
-                let a = roots[r]*x[q] - roots[r+1]*x[q+1]
-                let b = roots[r]*x[q+1] + roots[r+1]*x[q]
-                x[q] = x[p]-a
-                x[q+1] = x[p+1]-b
-                x[p] += a
-                x[p+1] += b
+                butterfly(mut x, p, q, roots[r], roots[r+1])
             }
             start += width
         }
