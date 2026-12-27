@@ -24,6 +24,16 @@ class BloodScorerTests(unittest.TestCase):
         # The swap also ties two substitutions with a deletion and insertion.
         self.assert_parity([(a, b), (b, a), (prefix + list("ab"), prefix + list("ba"))])
 
+    def test_short_band_and_misleading_greedy_alignment(self):
+        pairs = []
+        for n in (15, 16, 17, 47, 64, 127, 128, 511, 512):
+            ref = list(map(str, range(n)))
+            for k in (1, n // 4, n // 4 + 1):
+                pairs.append((ref, ref[:-k] + ["changed"] * k))
+            shifted = ["x", "y"] + ref[:-1] + ["tail"]
+            pairs.extend([(ref, shifted), (shifted, ref)])
+        self.assert_parity(pairs)
+
     def test_length_boundaries_after_suffix_trim(self):
         pairs = []
         suffix = ["same"] * 40

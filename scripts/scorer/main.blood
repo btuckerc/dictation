@@ -10,23 +10,26 @@ fn score(a: [u8], b: [u8]) -> u64 {
         m -= 1
         n -= 1
     }
-    // A wider retry pays for itself only on longer transcripts. Each
-    // successful band recovers the same preferred edits as the full matrix.
-    let limit = 32u64
-    if m >= 128 && n >= 128 && m <= n+limit && n <= m+limit {
-        let result = bounded_score(a, b, m, n, limit)
-        if result/unit <= limit { return result }
-    }
-
-    if m >= 512 && n >= 512 {
-        // Only retry when a concrete edit script guarantees the band fits.
-        // The bound controls the width, never the reported edits.
-        let budget = if m < n { m/2 } else { n/2 }
+    if m == 0 || n == 0 { return (m+n)*unit }
+    // A concrete alignment is an upper bound, never the answer. Narrow
+    // even the initial band when there are just a few edits. Keep small
+    // dense pairs on the full matrix.
+    let shorter = if m < n { m } else { n }
+    if shorter >= 16 {
+        let budget = if shorter >= 512 { shorter/2 } else if shorter >= 128 { 32u64 } else { shorter/4 }
         if m <= n+budget && n <= m+budget {
             let width = edit_bound(a, b, m, n, budget)
+            if width <= budget && width <= 32 {
+                return bounded_score(a, b, m, n, width)
+            }
+            // A shift can mislead the greedy script. Try a narrow band
+            // before committing to a wider search on longer transcripts.
+            if shorter >= 128 && m <= n+32 && n <= m+32 {
+                let result = bounded_score(a, b, m, n, 32)
+                if result/unit <= 32 { return result }
+            }
             if width <= budget {
-                let result = bounded_score(a, b, m, n, width)
-                if result/unit <= width { return result }
+                return bounded_score(a, b, m, n, width)
             }
         }
     }

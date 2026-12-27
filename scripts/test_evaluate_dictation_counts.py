@@ -45,6 +45,13 @@ def reference_counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
 
 
 class PythonScoringTests(unittest.TestCase):
+    def test_greedy_bound_preserves_tie_order_after_shifts(self):
+        for n in (24, 25, 128, 257):
+            ref = list("abca" * n)[:n]
+            for hyp in (ref[1:] + ["z"], ["x"] + ref[:-1] + ["z"], ref[2:] + ["z", "z"]):
+                for a, b in ((ref, hyp), (hyp, ref)):
+                    self.assertEqual(counts(a, b), reference_counts(a, b))
+
     def test_exhaustive_short_alignments_preserve_tie_order(self):
         sequences = [list(p) for size in range(6) for p in itertools.product("ab", repeat=size)]
         for ref, hyp in itertools.product(sequences, repeat=2):

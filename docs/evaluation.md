@@ -32,6 +32,11 @@ Each candidate also includes weighted aggregate WER and protected-term recall
 so accuracy can be compared alongside recorded latency without treating every
 clip as equally long.
 
+The evaluator matches CLI results to canonical input paths and preserves
+CLI output order. Repeated paths use the first manifest entry. Word scoring
+runs after the CLI exits and can use the [optional Blood scorer](../scripts/scorer/README.md).
+Changes in scoring time do not measure speech recognition speed.
+
 Silence, negation, and spoken self-correction examples need manual intent
 checks. Their word scores can be useful diagnostics, but they should not be
 used to rank candidates from a synthetic sample. Repeated clips are latency

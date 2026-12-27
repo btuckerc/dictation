@@ -8,27 +8,35 @@ Remove `scripts/scorer/.local/blood-score` to disable it. No app build is involv
 
 The evaluator scores each candidate after transcription, so WER computation
 is excluded from transcription wall times. Python retains Unicode tokenization,
-case folding and normalization. Batches with at least 10,000 total word
+case folding and normalization. Exact token matches and empty sides are
+scored locally. Remaining pairs with at least 10,000 total word
 comparisons (sum of reference length times hypothesis length) amortize
 process startup in synthetic trials. Smaller batches, payloads over 16 MB,
 missing helpers, timeouts (30 s), process errors and invalid responses use
 the Python scorer for the entire candidate.
 
 The private stdin protocol repeats two little-endian u32 word counts followed
-by the reference and hypothesis u32 IDs. IDs are local to each pair. Each
+by the reference and hypothesis u32 IDs. Each reference word uses its first
+position as its ID. Unseen hypothesis words share an ID equal to the reference
+length. Only cross-side equality matters. No transcript text crosses the pipe.
+The byte format works with earlier scorers. Each
 stdout line returns both lengths, substitutions, deletions, insertions and
 total errors in that order. Equal costs prefer diagonal, deletion, insertion.
 
 The scorer skips cells where reaching the current word offset and then
-the final offset would require more edits than the search limit. It first
-tries 32 edits for similar lengths of at least 128 words. For pairs with
-at least 512 words left on both sides, a greedy alignment can supply a
-larger upper bound up to half the shorter length. This alignment only
-limits the search. Dynamic programming still selects the exact edit counts
-and falls back to the full matrix when needed. Run
+the final offset would require more edits than the search limit. With at
+least 16 words left on each side after trimming equal suffixes, the scorer
+tries to bound that limit using a valid alignment that skips isolated
+insertions and deletions. Its budget is a quarter of the shorter length
+below 128 words, 32 edits up to 511 words, then half the shorter length.
+On longer pairs, a greedy alignment can miss a cheap shift. When the bound
+exceeds 32 edits and both sides have at least 128 words, the scorer still
+tries a 32-edit band if the length difference permits. Dynamic programming
+selects the exact edits, using the full matrix if necessary. Run
 `python3 -m unittest scripts/test_blood_scorer.py` after building to compare
 native counts against Python.
 
-The Python fallback also bounds its search. It uses the cost of replacing
-mismatched words in place and then adjusting the length. For long rows
-it stores distances and substitution counts in fixed-width arrays.
+The Python fallback bounds its search with the cost of replacing mismatched
+words in place and adjusting the length. When more than four positions
+disagree it also tries the greedy alignment and uses the tighter bound.
+Long rows store distances and substitution counts in fixed-width arrays.

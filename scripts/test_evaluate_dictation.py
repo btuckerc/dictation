@@ -1,6 +1,7 @@
 import importlib.util
 import itertools
 import json
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -70,6 +71,26 @@ class EvaluationMetricsTests(unittest.TestCase):
         self.assertEqual(result["found"], 2)
         self.assertEqual(result["missing_terms"], ["oauth"])
 
+    def test_first_embedded_term_does_not_hide_a_later_literal(self):
+        terms = ["SQL", "a+b", "URL", "a b", "SQL", "a_b", "A"]
+        text = "PostgreSQL a+b/1 x/URL SQL SQL_foo a\tb ΩURLé a_b"
+        result = MODULE.protected_term_recall(text, terms)
+        self.assertEqual(result["found_terms"], ["SQL", "URL", "a b", "SQL", "a_b"])
+        self.assertEqual(result["missing_terms"], ["a+b", "A"])
+
+    def test_prompt_preserves_first_occurrences_and_explicit_override(self):
+        candidate = {"name": "whisper", "model": "fake", "use_vocabulary": True}
+        items = [{"protected_terms": ["B", "A", "B"]}, {"protected_terms": ["A", "C"]}]
+        self.assertEqual(MODULE._prompt_for(candidate, items), "Technical vocabulary: B, A, C.")
+        candidate["initial_prompt"] = "custom"
+        self.assertEqual(MODULE._prompt_for(candidate, items), "custom")
+
+    def test_folding_preserves_boundaries_at_size_cutoff(self):
+        for length in (4095, 4096, 4097):
+            for tail in ("O'Brien_X", "İABC Straße_ΓΣ"):
+                text = tail.rjust(length)
+                self.assertEqual(MODULE.tokenize(text), [w.casefold() for w in MODULE.WORD_RE.findall(text)])
+
 
 class BatchScoringTests(unittest.TestCase):
     def test_common_suffix_keeps_lengths_and_tie_order(self):
@@ -112,9 +133,31 @@ class BatchScoringTests(unittest.TestCase):
             helper.assert_not_called()
         self.assertEqual(rows[0]["wer"], MODULE.normalized_wer("a b", "b a"))
 
+    def test_native_payload_compares_only_across_sides(self):
+        pairs = [(["a", "a", "b"], ["b", "x", "y", "a"]), (["x"], ["x"])]
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b"3 4 3 0 1 4\n1 1 0 0 0 0\n"
+            MODULE._blood_counts(pairs)
+        data = run.call_args.kwargs["input"]
+        self.assertEqual(data.itemsize, 1)
+        self.assertEqual(bytes(data), struct.pack("<13I", 3, 4, 0, 0, 2, 2, 3, 3, 0, 1, 1, 0, 0))
+
+    def test_mixed_batch_keeps_local_scores_out_of_helper(self):
+        rows = [{"reference": "a " * 100, "raw_transcript": "b " * 100},
+                {"reference": "Straße " * 200, "raw_transcript": "STRASSE " * 200},
+                {"reference": "", "raw_transcript": "noise"},
+                {"reference": "a b", "raw_transcript": "b a"}]
+        expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
+        with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(
+            MODULE, "_blood_counts", return_value=[expected[0].copy(), expected[3].copy()]
+        ) as helper:
+            MODULE._batch_wer(rows)
+            helper.assert_called_once_with([(["a"] * 100, ["b"] * 100), (["a", "b"], ["b", "a"])])
+        self.assertEqual([r["wer"] for r in rows], expected)
+
     def test_helper_failures_discard_entire_batch(self):
         rows = [{"reference": "a b", "raw_transcript": "b a"},
-                {"reference": "a " * 100, "raw_transcript": "a " * 100}]
+                {"reference": "a " * 100, "raw_transcript": "b " * 100}]
         expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
         # A plausible but wrong first result must also be discarded.
         first = b"2 2 0 1 1 2\n"
@@ -141,6 +184,36 @@ class BatchScoringTests(unittest.TestCase):
         actual = MODULE._blood_counts([(MODULE.tokenize(a), MODULE.tokenize(b)) for a, b in pairs])
         self.assertEqual(actual, [MODULE.word_error_counts(a, b) for a, b in pairs])
 
+    def test_batch_lookup_accepts_aliases_and_prefers_first_duplicate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "clip").touch()
+            (root / "alias").symlink_to("clip")
+            cli = root / "fake-cli"
+            cli.write_text("""#!/usr/bin/env python3
+import json
+from pathlib import Path
+for name in ("ignored", "alias", "clip"):
+    print(json.dumps({"file": str(Path(__file__).with_name(name)), "text": "changed " * 100}))
+""")
+            cli.chmod(0o700)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "inputs": [{"path": "clip", "reference": "first " * 100}, {"path": "alias", "reference": "second"}],
+                "candidates": [{"name": "fake", "model": "fake-cli"}],
+            }))
+            with patch.object(MODULE, "sha256_file", wraps=MODULE.sha256_file) as digest, patch.object(
+                MODULE, "_blood_counts", wraps=MODULE._blood_counts
+            ) as helper:
+                report = MODULE.evaluate(manifest, cli)
+                if MODULE._SCORER.is_file():
+                    helper.assert_called_once()
+            self.assertEqual(digest.call_count, 2)  # Once for CLI metadata and once as the model.
+            self.assertEqual(report["cli"]["sha256"], report["runtime_hashes"]["transcribe_cli_sha256"])
+            results = report["candidates"][0]["results"]
+            self.assertEqual([r["reference"] for r in results], ["first " * 100] * 2)
+            self.assertEqual([r["wer"]["substitutions"] for r in results], [100, 100])
+
     def test_evaluate_scores_one_candidate_in_cli_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -160,8 +233,7 @@ with open(sys.argv[sys.argv.index("--batch") + 1]) as batch:
             }))
             with patch.object(MODULE, "_blood_counts", wraps=MODULE._blood_counts) as helper:
                 candidate = MODULE.evaluate(manifest, cli)["candidates"][0]
-                if MODULE._SCORER.is_file():
-                    helper.assert_called_once()
+                helper.assert_not_called()  # A normalized match and an empty reference.
             self.assertEqual([r["wer"]["wer"] for r in candidate["results"]], [1.0, 0.0])
             self.assertEqual(candidate["summary"]["weighted_wer"], 0.01)
             self.assertEqual(candidate["summary"]["protected_term_recall"], 1.0)

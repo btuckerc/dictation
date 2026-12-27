@@ -12,7 +12,7 @@ import hashlib
 import itertools
 import json
 import re
-import struct
+import string
 import subprocess
 import sys
 import tempfile
@@ -23,11 +23,15 @@ from typing import Any, Iterable
 
 
 WORD_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
-IDENTIFIER_CHAR_RE = r"A-Za-z0-9_/"
+IDENTIFIER_CHARS = string.ascii_letters + string.digits + "_/"
 
 
 def tokenize(text: str) -> list[str]:
     """Return case-folded word tokens while retaining identifier spelling."""
+    # ASCII folding cannot change word boundaries. Bound the temporary
+    # string for long transcripts and tokenize before folding Unicode.
+    if len(text) <= 4096 and text.isascii():
+        return WORD_RE.findall(text.lower())
     words = WORD_RE.findall(text)
     for index, word in enumerate(words):
         words[index] = word.casefold()
@@ -44,6 +48,8 @@ def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
     # equal prefixes instead could change the reported edit breakdown.
     m, n = len(ref), len(hyp)
     end_ref, end_hyp = m, n
+    if ref == hyp:
+        end_ref = end_hyp = 0
     while end_ref and end_hyp and ref[end_ref - 1] == hyp[end_hyp - 1]:
         end_ref -= 1
         end_hyp -= 1
@@ -82,6 +88,23 @@ def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
     }
 
 
+def _edit_bound(ref: list[str], hyp: list[str], m: int, n: int, limit: int) -> int:
+    """Try skipping isolated inserted or deleted words in a valid alignment."""
+    i = j = cost = 0
+    while i < m and j < n:
+        if ref[i] != hyp[j]:
+            cost += 1
+            if cost >= limit:
+                return limit
+            if i + 1 < m and ref[i + 1] == hyp[j]:
+                i += 1
+            elif j + 1 < n and ref[i] == hyp[j + 1]:
+                j += 1
+        i += 1
+        j += 1
+    return min(limit, cost + (m - i) + (n - j))
+
+
 def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tuple[int, int]:
     """Return distance and substitutions for the untrimmed portions."""
     # Substituting at mismatches and appending or deleting the remainder
@@ -89,9 +112,12 @@ def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tu
     # word offset and then the final offset within that many edits.
     below, upper = end_ref, end_hyp
     if end_ref >= 24 and end_hyp >= 24:
-        limit = abs(end_ref - end_hyp) + sum(
-            ref[i] != hyp[i] for i in range(min(end_ref, end_hyp))
-        )
+        mismatches = sum(ref[i] != hyp[i] for i in range(min(end_ref, end_hyp)))
+        limit = abs(end_ref - end_hyp) + mismatches
+        # A shift can make most positions disagree after a single edit.
+        # Skip the second scan when the initial band is already narrow.
+        if mismatches > 4:
+            limit = _edit_bound(ref, hyp, end_ref, end_hyp, limit)
         below = (limit + end_ref - end_hyp) // 2
         upper = (limit + end_hyp - end_ref) // 2
 
@@ -158,14 +184,21 @@ _FIELDS = ("reference_words", "hypothesis_words", "substitutions", "deletions", 
 
 
 def _blood_counts(pairs: list[tuple[list[str], list[str]]]) -> list[dict[str, int]]:
-    payload = bytearray()
+    payload = array("I")
+    if payload.itemsize != 4:
+        raise ValueError("scorer requires 32-bit word IDs")
     for ref, hyp in pairs:
-        # IDs need only agree within a pair. No transcript text crosses the pipe.
+        payload.append(len(ref))
+        payload.append(len(hyp))
+        # The scorer only compares across sides. A reference word's first
+        # position is its ID. All unseen words can share an out-of-range ID.
         vocab: dict[str, int] = {}
-        ids = [vocab.setdefault(word, len(vocab)) for word in itertools.chain(ref, hyp)]
-        payload.extend(struct.pack(f"<II{len(ids)}I", len(ref), len(hyp), *ids))
+        payload.extend(map(vocab.setdefault, ref, range(len(ref))))
+        payload.extend(map(vocab.get, hyp, itertools.repeat(len(ref))))
+    if sys.byteorder != "little":
+        payload.byteswap()
     result = subprocess.run(
-        [str(_SCORER)], input=payload, capture_output=True, check=True, timeout=30,
+        [str(_SCORER)], input=memoryview(payload).cast("B"), capture_output=True, check=True, timeout=30,
     )
     lines = result.stdout.splitlines()
     if len(lines) != len(pairs):
@@ -183,19 +216,32 @@ def _blood_counts(pairs: list[tuple[list[str], list[str]]]) -> list[dict[str, in
 
 
 def _batch_wer(rows: list[dict[str, Any]]) -> None:
-    """Score a candidate in output order, falling back for the entire batch."""
-    pairs = [(tokenize(row["reference"]), tokenize(row["raw_transcript"])) for row in rows]
+    """Handle trivial rows locally and score the remaining pairs as one batch."""
+    pending = []
+    pairs = []
+    for row in rows:
+        reference = row["reference"]
+        transcript = row["raw_transcript"]
+        ref = tokenize(reference)
+        hyp = ref if reference == transcript else tokenize(transcript)
+        if not ref or not hyp or ref == hyp:
+            row["wer"] = _normalize(_counts(ref, hyp))
+        else:
+            pending.append(row)
+            pairs.append((ref, hyp))
+    if not pairs:
+        return
     counts = None
     if (sum(len(a) * len(b) for a, b in pairs) >= _MIN_CELLS
             and sum(2 + len(a) + len(b) for a, b in pairs) <= _MAX_PAYLOAD_WORDS):
         try:
             if _SCORER.is_file():
                 counts = _blood_counts(pairs)
-        except (OSError, subprocess.SubprocessError, ValueError, struct.error):
+        except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
             pass  # Optional accelerator unavailable or incompatible.
     if counts is None:
         counts = [_counts(a, b) for a, b in pairs]
-    for row, score in zip(rows, counts):
+    for row, score in zip(pending, counts):
         row["wer"] = _normalize(score)
 
 
@@ -205,10 +251,20 @@ def protected_term_recall(transcript: str, protected_terms: Iterable[str]) -> di
     found: list[str] = []
     missing: list[str] = []
     for term in terms:
-        # Spaces in a phrase may vary, while identifier punctuation and case
-        # remain exact. Identifier boundaries include underscores and slashes.
+        # A rejected first occurrence can still be followed by a valid one.
+        # Leave that case and flexible phrase spacing to the regex.
+        if " " not in term:
+            start = transcript.find(term)
+            if start < 0:
+                missing.append(term)
+                continue
+            end = start + len(term)
+            if ((not start or transcript[start - 1] not in IDENTIFIER_CHARS)
+                    and (end == len(transcript) or transcript[end] not in IDENTIFIER_CHARS)):
+                found.append(term)
+                continue
         literal = re.escape(term).replace("\\ ", r"\s+")
-        pattern = rf"(?<![{IDENTIFIER_CHAR_RE}]){literal}(?![{IDENTIFIER_CHAR_RE}])"
+        pattern = rf"(?<![{IDENTIFIER_CHARS}]){literal}(?![{IDENTIFIER_CHARS}])"
         present = re.search(pattern, transcript) is not None
         (found if present else missing).append(term)
     return {
@@ -258,23 +314,27 @@ def _is_whisper(candidate: dict[str, Any]) -> bool:
 def _prompt_for(candidate: dict[str, Any], inputs: list[dict[str, Any]]) -> str | None:
     if not candidate.get("use_vocabulary", False) or not _is_whisper(candidate):
         return None
-    terms = []
-    for item in inputs:
-        for term in item.get("protected_terms", []):
-            if term not in terms:
-                terms.append(term)
-    return candidate.get("initial_prompt") or ("Technical vocabulary: " + ", ".join(terms) + "." if terms else None)
+    if candidate.get("initial_prompt"):
+        return candidate["initial_prompt"]
+    terms = dict.fromkeys(term for item in inputs for term in item.get("protected_terms", []))
+    return "Technical vocabulary: " + ", ".join(terms) + "." if terms else None
 
 
 def evaluate(manifest_path: Path, cli: Path, backend: str | None = None, threads: int | None = None) -> dict[str, Any]:
     inputs, candidates = _load_manifest(manifest_path)
     if not cli.is_file():
         raise FileNotFoundError(f"transcribe CLI not found: {cli}")
+    # Manifest paths are canonical already. Keep the first entry for
+    # duplicates to match manifest order.
+    by_path = {}
+    for item in inputs:
+        by_path.setdefault(item["path"], item)
+    cli_hash = sha256_file(cli)
     output: dict[str, Any] = {
         "schema_version": 1,
         "manifest": str(manifest_path.resolve()),
-        "cli": {"path": str(cli.resolve()), "sha256": sha256_file(cli)},
-        "runtime_hashes": {"transcribe_cli_sha256": sha256_file(cli)},
+        "cli": {"path": str(cli.resolve()), "sha256": cli_hash},
+        "runtime_hashes": {"transcribe_cli_sha256": cli_hash},
         "candidates": [],
     }
     for candidate in candidates:
@@ -316,8 +376,11 @@ def evaluate(manifest_path: Path, cli: Path, backend: str | None = None, threads
                     continue
                 if "file" not in row:
                     continue
-                index = next((i for i, item in enumerate(inputs) if str(Path(item["path"]).resolve()) == str(Path(row["file"]).resolve())), None)
-                if index is None:
+                path = row["file"]
+                item = by_path.get(path)
+                if item is None:
+                    item = by_path.get(str(Path(path).resolve()))
+                if item is None:
                     continue
                 if cold_start_wall_ms is None:
                     cold_start_wall_ms = (now - started) * 1000
@@ -325,13 +388,13 @@ def evaluate(manifest_path: Path, cli: Path, backend: str | None = None, threads
                 engine = {key: row[key] for key in ("mel_ms", "encode_ms", "decode_ms") if key in row}
                 engine["total_ms"] = sum(value for key, value in engine.items() if key != "total_ms" and isinstance(value, (int, float)))
                 result = {
-                    "input": inputs[index]["path"],
-                    "reference": inputs[index]["reference"],
-                    "protected_terms": inputs[index].get("protected_terms", []),
+                    "input": item["path"],
+                    "reference": item["reference"],
+                    "protected_terms": item.get("protected_terms", []),
                     "raw_transcript": transcript,
                     "wall_ms": (now - previous) * 1000,
                     "engine_ms": engine,
-                    "protected_term_recall": protected_term_recall(transcript, inputs[index].get("protected_terms", [])),
+                    "protected_term_recall": protected_term_recall(transcript, item.get("protected_terms", [])),
                 }
                 rows.append(result)
                 previous = now
