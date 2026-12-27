@@ -44,35 +44,57 @@ def word_error_counts(reference: str, hypothesis: str) -> dict[str, int]:
 
 
 def _counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
+    return _simple_counts(ref, hyp) or _aligned_counts(ref, hyp)
+
+
+def _simple_counts(ref: list[str], hyp: list[str]) -> dict[str, int] | None:
+    """Resolve only alignments with a proven distance and edit breakdown."""
+    m, n = len(ref), len(hyp)
+    if not m or not n:
+        return _edit_counts(m, n, m + n, 0)
+    if m == n:
+        if ref == hyp:
+            return _edit_counts(m, n, 0, 0)
+        # At most two mismatches make the diagonal optimal at every
+        # prefix. A competing path leaving it needs at least two edits,
+        # and the diagonal wins ties, including adjacent transpositions.
+        mismatches = 0
+        for a, b in zip(ref, hyp):
+            if a != b:
+                mismatches += 1
+                if mismatches > 2:
+                    return None
+        return _edit_counts(m, n, mismatches, mismatches)
+
+    # A subsequence attains the length lower bound with only indels.
+    # Consuming the iterator keeps repeated words in their original order.
+    shorter, longer = (ref, hyp) if m < n else (hyp, ref)
+    remaining = iter(longer)
+    for word in shorter:
+        if word not in remaining:
+            return None
+    return _edit_counts(m, n, abs(m - n), 0)
+
+
+def _aligned_counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
+    """Score a pair that _simple_counts could not resolve."""
     # The diagonal wins every trailing match, including ties. Removing
     # equal prefixes instead could change the reported edit breakdown.
     m, n = len(ref), len(hyp)
     end_ref, end_hyp = m, n
-    if ref == hyp:
-        end_ref = end_hyp = 0
     while end_ref and end_hyp and ref[end_ref - 1] == hyp[end_hyp - 1]:
         end_ref -= 1
         end_hyp -= 1
 
-    if not end_ref or not end_hyp:
-        distance, substitutions = end_ref + end_hyp, 0
-    elif end_ref == end_hyp == 1:
-        # A matching pair would already have been trimmed.
-        distance = substitutions = 1
-    elif end_hyp == 1 or end_ref == 1:
-        # Search only the remaining prefix. A single word either matches
-        # once or needs one substitution.
-        try:
-            if end_hyp == 1:
-                ref.index(hyp[0], 0, end_ref)
-            else:
-                hyp.index(ref[0], 0, end_hyp)
-            substitutions = 0
-        except ValueError:
-            substitutions = 1
-        distance = end_ref + end_hyp - 2 + substitutions
-    else:
-        distance, substitutions = _alignment(ref, hyp, end_ref, end_hyp)
+    if end_hyp == 1 or end_ref == 1:
+        # A match anywhere in the remaining prefix would have made
+        # this a subsequence, already handled by _simple_counts.
+        return _edit_counts(m, n, max(end_ref, end_hyp), 1)
+    distance, substitutions = _alignment(ref, hyp, end_ref, end_hyp)
+    return _edit_counts(m, n, distance, substitutions)
+
+
+def _edit_counts(m: int, n: int, distance: int, substitutions: int) -> dict[str, int]:
     # Deletions plus insertions account for the remaining errors, and
     # deletions minus insertions equal the original length difference.
     indels = distance - substitutions
@@ -180,7 +202,6 @@ def _normalize(counts: dict[str, Any]) -> dict[str, Any]:
 _SCORER = Path(__file__).resolve().parent / "scorer" / ".local" / "blood-score"
 _MIN_CELLS = 10_000
 _MAX_PAYLOAD_WORDS = 4_000_000  # 16 MB including length headers
-_FIELDS = ("reference_words", "hypothesis_words", "substitutions", "deletions", "insertions", "errors")
 
 
 def _blood_counts(pairs: list[tuple[list[str], list[str]]]) -> list[dict[str, int]]:
@@ -205,30 +226,45 @@ def _blood_counts(pairs: list[tuple[list[str], list[str]]]) -> list[dict[str, in
         raise ValueError("incomplete scorer batch")
     rows = []
     for line, (ref, hyp) in zip(lines, pairs):
-        values = tuple(map(int, line.split()))
-        m, n, subs, dels, ins, errors = values
-        if (min(values) < 0 or (m, n) != (len(ref), len(hyp))
+        m, n, subs, dels, ins, errors = map(int, line.split())
+        if (m != len(ref) or n != len(hyp) or min(subs, dels, ins) < 0
                 or m - dels != n - ins or subs > m - dels
                 or errors != subs + dels + ins or errors > max(m, n)):
             raise ValueError("invalid scorer counts")
-        rows.append(dict(zip(_FIELDS, values)))
+        rows.append(_edit_counts(m, n, errors, subs))
     return rows
 
 
-def _batch_wer(rows: list[dict[str, Any]]) -> None:
+def _batch_wer(rows: list[dict[str, Any]], previous: list[dict[str, Any]] | None = None) -> None:
     """Handle trivial rows locally and score the remaining pairs as one batch."""
+    # The previous report already owns the text and counts. Reuse only
+    # exact inputs, even if the CLI returned files in a different order.
+    prior = {row["input"]: row for row in previous} if previous else None
     pending = []
     pairs = []
     for row in rows:
         reference = row["reference"]
         transcript = row["raw_transcript"]
+        if prior is not None:
+            old = prior.get(row["input"])
+            if old is not None and old["reference"] == reference and old["raw_transcript"] == transcript:
+                row["wer"] = old["wer"].copy()
+                continue
+        if reference == transcript:
+            # tokenize folds Unicode after splitting, and ASCII folding
+            # preserves word boundaries. Only the count is needed here.
+            size = len(WORD_RE.findall(reference))
+            row["wer"] = _normalize(_edit_counts(size, size, 0, 0))
+            continue
         ref = tokenize(reference)
-        hyp = ref if reference == transcript else tokenize(transcript)
-        if not ref or not hyp or ref == hyp:
-            row["wer"] = _normalize(_counts(ref, hyp))
+        hyp = tokenize(transcript)
+        simple = _simple_counts(ref, hyp)
+        if simple is not None:
+            row["wer"] = _normalize(simple)
         else:
             pending.append(row)
             pairs.append((ref, hyp))
+    del prior  # Release the lookup before allocating the native payload.
     if not pairs:
         return
     counts = None
@@ -240,7 +276,7 @@ def _batch_wer(rows: list[dict[str, Any]]) -> None:
         except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
             pass  # Optional accelerator unavailable or incompatible.
     if counts is None:
-        counts = [_counts(a, b) for a, b in pairs]
+        counts = [_aligned_counts(a, b) for a, b in pairs]
     for row, score in zip(pending, counts):
         row["wer"] = _normalize(score)
 
@@ -408,7 +444,8 @@ def evaluate(manifest_path: Path, cli: Path, backend: str | None = None, threads
                 raise RuntimeError(f"{candidate['name']} failed with exit code {returncode}: {stderr[-2000:]}")
             if len(rows) != len(inputs):
                 raise RuntimeError(f"{candidate['name']} returned {len(rows)} results for {len(inputs)} inputs")
-            _batch_wer(rows)
+            previous = output["candidates"][-1]["results"] if output["candidates"] else None
+            _batch_wer(rows, previous)
             total_reference_words = sum(row["wer"]["reference_words"] for row in rows)
             total_errors = sum(row["wer"]["errors"] for row in rows)
             total_terms = sum(row["protected_term_recall"]["total"] for row in rows)

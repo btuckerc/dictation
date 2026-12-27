@@ -16,6 +16,16 @@ class BloodScorerTests(unittest.TestCase):
             with self.subTest(m=len(ref), n=len(hyp), tail=hyp[-7:]):
                 self.assertEqual(result, evaluator["_counts"](ref, hyp))
 
+    def test_certified_bounds_and_near_misses(self):
+        words = list(map(str, range(256)))
+        added = words[:20] + ["extra"] + words[20:] + ["extra"]
+        # A substitution on top of insertions exceeds the length bound.
+        changed = added.copy()
+        changed[50] = "other"
+        pairs = [(words, words[:-1] + ["x"]), (words, words[:-2] + ["x", "y"]),
+                 (words, added), (added, words), (words, changed), (changed, words)]
+        self.assert_parity(pairs)
+
     def test_alignment_ties(self):
         prefix = ["shared"] * 128
         a = prefix + list("aaabaab")

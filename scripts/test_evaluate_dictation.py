@@ -124,14 +124,51 @@ class BatchScoringTests(unittest.TestCase):
                                  substitutions=subs, deletions=d, insertions=i, errors=subs + d + i),
                         )
 
+    def test_repeat_scores_require_both_texts_and_do_not_alias(self):
+        def clip(key, ref, text):
+            return {"input": key, "reference": ref, "raw_transcript": text}
+
+        previous = [clip("a", "a b c", "b c a"), clip("b", "x", "x"),
+                    clip("b", "x", "y"), clip("c", "changed", "c")]
+        MODULE._batch_wer(previous)
+        rows = [clip("c", "c", "c"), clip("b", "x", "x"), clip("a", "a b c", "b c a"),
+                clip("d", "i", "İ"), clip("a", "a b c", "a b c d")]
+        expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
+        with patch.object(MODULE, "_aligned_counts", wraps=MODULE._aligned_counts) as align:
+            MODULE._batch_wer(rows, previous)
+            align.assert_not_called()  # Only the unchanged rotation needed alignment.
+        self.assertEqual([r["wer"] for r in rows], expected)
+        self.assertIsNot(rows[2]["wer"], previous[0]["wer"])
+
+    def test_exact_text_word_count_preserves_token_boundaries(self):
+        texts = ["", "___", "A_B/4 don't 77", "İa ζ ΟΣ ß 東京 can't O’Brien", "ẞ_Æ " * 2000]
+        rows = [{"reference": s, "raw_transcript": s} for s in texts]
+        MODULE._batch_wer(rows)
+        self.assertEqual([r["wer"] for r in rows], [MODULE.normalized_wer(s, s) for s in texts])
+
+    def test_simple_edits_skip_both_aligners(self):
+        prefix = "Straße 東京 " * 100
+        pairs = [("a b", "b a"), ("a b a", "a a"), ("a a", "a b a"),
+                 ("a b c", "x b c"), ("a b c", "x b y")]
+        rows = [{"reference": prefix + a, "raw_transcript": prefix.casefold() + b}
+                for a, b in pairs]
+        with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(
+            MODULE, "_blood_counts"
+        ) as helper, patch.object(MODULE, "_alignment") as fallback:
+            MODULE._batch_wer(rows)
+            helper.assert_not_called()
+            fallback.assert_not_called()
+        self.assertEqual([(r["wer"]["substitutions"], r["wer"]["deletions"], r["wer"]["insertions"])
+                          for r in rows], [(2, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 0), (2, 0, 0)])
+
     def test_small_and_oversized_batches_skip_helper(self):
-        rows = [{"reference": "a b", "raw_transcript": "b a"}]
+        rows = [{"reference": "a b c", "raw_transcript": "b c a"}]
         with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(MODULE, "_blood_counts") as helper:
             MODULE._batch_wer(rows)
-            with patch.object(MODULE, "_MIN_CELLS", 1), patch.object(MODULE, "_MAX_PAYLOAD_WORDS", 5):
+            with patch.object(MODULE, "_MIN_CELLS", 1), patch.object(MODULE, "_MAX_PAYLOAD_WORDS", 7):
                 MODULE._batch_wer(rows)
             helper.assert_not_called()
-        self.assertEqual(rows[0]["wer"], MODULE.normalized_wer("a b", "b a"))
+        self.assertEqual(rows[0]["wer"], MODULE.normalized_wer("a b c", "b c a"))
 
     def test_native_payload_compares_only_across_sides(self):
         pairs = [(["a", "a", "b"], ["b", "x", "y", "a"]), (["x"], ["x"])]
@@ -146,24 +183,25 @@ class BatchScoringTests(unittest.TestCase):
         rows = [{"reference": "a " * 100, "raw_transcript": "b " * 100},
                 {"reference": "Straße " * 200, "raw_transcript": "STRASSE " * 200},
                 {"reference": "", "raw_transcript": "noise"},
-                {"reference": "a b", "raw_transcript": "b a"}]
+                {"reference": "a b c", "raw_transcript": "b c a"}]
         expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
         with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(
             MODULE, "_blood_counts", return_value=[expected[0].copy(), expected[3].copy()]
         ) as helper:
             MODULE._batch_wer(rows)
-            helper.assert_called_once_with([(["a"] * 100, ["b"] * 100), (["a", "b"], ["b", "a"])])
+            helper.assert_called_once_with([(["a"] * 100, ["b"] * 100), (["a", "b", "c"], ["b", "c", "a"])])
         self.assertEqual([r["wer"] for r in rows], expected)
 
     def test_helper_failures_discard_entire_batch(self):
-        rows = [{"reference": "a b", "raw_transcript": "b a"},
+        rows = [{"reference": "a b c", "raw_transcript": "b c a"},
                 {"reference": "a " * 100, "raw_transcript": "b " * 100}]
         expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
         # A plausible but wrong first result must also be discarded.
-        first = b"2 2 0 1 1 2\n"
+        first = b"3 3 3 0 0 3\n"
         for failure in (FileNotFoundError(), subprocess.TimeoutExpired("score", 30),
                         subprocess.CalledProcessError(1, "score"), first, first + b"invalid",
-                        first + b"100 100 0 1 0 1", first + b"1 1 0 0 0 0"):
+                        first + b"100 100 0 1 0 1", first + b"100 100 -1 1 1 1",
+                        first + b"100 100 2 -1 -1 0", first + b"1 1 0 0 0 0"):
             with self.subTest(failure=failure), patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(
                 subprocess, "run"
             ) as run:

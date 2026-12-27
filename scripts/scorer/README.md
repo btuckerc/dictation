@@ -8,12 +8,19 @@ Remove `scripts/scorer/.local/blood-score` to disable it. No app build is involv
 
 The evaluator scores each candidate after transcription, so WER computation
 is excluded from transcription wall times. Python retains Unicode tokenization,
-case folding and normalization. Exact token matches and empty sides are
-scored locally. Remaining pairs with at least 10,000 total word
+case folding and normalization. Python scores exact matches, empty sides,
+equal-length pairs with at most two mismatches and subsequences locally.
+At most two mismatches make the diagonal optimal at every prefix, with
+ties favoring substitutions. A subsequence reaches the length difference
+with only insertions or only deletions. Within an evaluation, an unchanged
+reference and transcript for the same input reuse the previous candidate’s
+WER counts, without retaining token lists between candidates.
+
+Remaining pairs with at least 10,000 total word
 comparisons (sum of reference length times hypothesis length) amortize
 process startup in synthetic trials. Smaller batches, payloads over 16 MB,
 missing helpers, timeouts (30 s), process errors and invalid responses use
-the Python scorer for the entire candidate.
+the Python scorer for all remaining pairs.
 
 The private stdin protocol repeats two little-endian u32 word counts followed
 by the reference and hypothesis u32 IDs. Each reference word uses its first
@@ -31,8 +38,10 @@ insertions and deletions. Its budget is a quarter of the shorter length
 below 128 words, 32 edits up to 511 words, then half the shorter length.
 On longer pairs, a greedy alignment can miss a cheap shift. When the bound
 exceeds 32 edits and both sides have at least 128 words, the scorer still
-tries a 32-edit band if the length difference permits. Dynamic programming
-selects the exact edits, using the full matrix if necessary. Run
+tries a 32-edit band if the length difference permits. The helper returns
+directly when the alignment attains the length difference or proves a
+single substitution. Otherwise dynamic programming selects the exact
+edits, using the full matrix if necessary. Run
 `python3 -m unittest scripts/test_blood_scorer.py` after building to compare
 native counts against Python.
 

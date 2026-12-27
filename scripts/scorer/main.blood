@@ -11,7 +11,7 @@ fn score(a: [u8], b: [u8]) -> u64 {
         n -= 1
     }
     if m == 0 || n == 0 { return (m+n)*unit }
-    // A concrete alignment is an upper bound, never the answer. Narrow
+    // A concrete alignment gives an upper bound on the distance. Narrow
     // even the initial band when there are just a few edits. Keep small
     // dense pairs on the full matrix.
     let shorter = if m < n { m } else { n }
@@ -19,6 +19,11 @@ fn score(a: [u8], b: [u8]) -> u64 {
         let budget = if shorter >= 512 { shorter/2 } else if shorter >= 128 { 32u64 } else { shorter/4 }
         if m <= n+budget && n <= m+budget {
             let width = edit_bound(a, b, m, n, budget)
+            // Reaching the length difference proves the script uses only
+            // insertions or only deletions. Equal lengths with one edit
+            // must be a substitution, since a mismatch remains.
+            if m == n+width || n == m+width { return width*unit }
+            if width == 1 { return unit+1 }
             if width <= budget && width <= 32 {
                 return bounded_score(a, b, m, n, width)
             }
@@ -46,9 +51,11 @@ fn score(a: [u8], b: [u8]) -> u64 {
             let above = row[j+1]
             let best = diag
             if word != std.bytes.load_u32_le(b, j*4) { best += unit+1 }
-            // Strict improvements keep diagonal, then deletion, then insertion.
-            if (above+unit)/unit < best/unit { best = above+unit }
-            if (left+unit)/unit < best/unit { best = left+unit }
+            // Clear the incumbent's substitution count. A packed candidate
+            // beats that threshold only at strictly lower distance, keeping
+            // diagonal, then deletion, then insertion on ties.
+            if above+unit < (best/unit)*unit { best = above+unit }
+            if left+unit < (best/unit)*unit { best = left+unit }
             diag = above
             left = best
             row[j+1] = best
@@ -112,8 +119,8 @@ fn bounded_score(a: [u8], b: [u8], m: u64, n: u64, k: u64) -> u64 {
             let best = diag
             if word != std.bytes.load_u32_le(b, (j-1)*4) { best += unit+1 }
             // Strict improvements keep diagonal, then deletion, then insertion.
-            if (above+unit)/unit < best/unit { best = above+unit }
-            if (left+unit)/unit < best/unit { best = left+unit }
+            if above+unit < (best/unit)*unit { best = above+unit }
+            if left+unit < (best/unit)*unit { best = left+unit }
             diag = above
             left = best
             row[j] = best
