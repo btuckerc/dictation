@@ -519,6 +519,13 @@ pub(crate) async fn process_transcription_output(
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "native-entry"))]
+fn native_compatible(settings: &AppSettings) -> bool {
+    settings.paste_method == crate::settings::PasteMethod::Direct
+        && !settings.auto_submit
+        && settings.clipboard_handling == crate::settings::ClipboardHandling::DontModify
+}
+
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let _configuration = crate::dictation::lock_configuration();
@@ -528,6 +535,15 @@ impl ShortcutAction for TranscribeAction {
         // Load model in the background
         let tm = app.state::<Arc<TranscriptionManager>>();
         let rm = app.state::<Arc<AudioRecordingManager>>();
+
+        #[cfg(all(target_os = "macos", feature = "native-entry"))]
+        if crate::native_entry::enabled() {
+            if native_compatible(&get_settings(app)) {
+                crate::native_entry::begin();
+            } else {
+                drop(crate::native_entry::take());
+            }
+        }
 
         // Load ASR model and VAD model in parallel
         let kickoff_started = Instant::now();
@@ -656,6 +672,8 @@ impl ShortcutAction for TranscribeAction {
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
         } else {
+            #[cfg(all(target_os = "macos", feature = "native-entry"))]
+            drop(crate::native_entry::take());
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
             tm.cancel_stream();
@@ -686,6 +704,9 @@ impl ShortcutAction for TranscribeAction {
     }
 
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        #[cfg(all(target_os = "macos", feature = "native-entry"))]
+        let native_ticket = crate::native_entry::take();
+
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -865,6 +886,26 @@ impl ShortcutAction for TranscribeAction {
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
                             } else {
+                                #[cfg(all(target_os = "macos", feature = "native-entry"))]
+                                if crate::native_entry::enabled() {
+                                    let settings = get_settings(&ah);
+                                    let text =
+                                        utils::format_output(processed.final_text, &settings);
+                                    let cancelled = || rm.was_cancelled_since(cancel_generation);
+                                    let issued = native_compatible(&settings)
+                                        && !cancelled()
+                                        && native_ticket.is_some_and(|ticket| {
+                                            ticket.commit(&text, cancelled).is_ok()
+                                        });
+                                    if !issued && !cancelled() {
+                                        error!("Native entry unavailable or unconfirmed, no retry");
+                                        let _ = ah.emit("paste-error", ());
+                                    }
+                                    utils::hide_recording_overlay(&ah);
+                                    set_tray_state(&ah, TrayIconState::Idle);
+                                    save_history.await;
+                                    return;
+                                }
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;

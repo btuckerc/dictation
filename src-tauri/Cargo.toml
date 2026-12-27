@@ -8,6 +8,7 @@ license = "MIT"
 default-run = "dictation"
 
 [features]
+native-entry = []
 blood-fft = []
 
 [profile.dev]
