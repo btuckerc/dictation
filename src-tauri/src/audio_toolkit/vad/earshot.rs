@@ -31,17 +31,11 @@ impl EarshotVad {
 }
 
 // Signless IEEE 754 bits sort by magnitude, with every NaN above infinity.
-// Once the magnitude exceeds one, only a non-finite value can change the
-// decision. Keep scanning from that point and stop at the first invalid sample.
+// A single integer maximum can be vectorized. Floating-point max would
+// discard NaNs and could send an invalid frame to the detector.
 fn needs_clamp(frame: &[f32]) -> Option<bool> {
-    let mut magnitudes = frame.iter().map(|sample| sample.abs().to_bits());
-    let Some(first) = magnitudes.find(|&bits| bits > 1.0_f32.to_bits()) else {
-        return Some(false);
-    };
-    if first >= f32::INFINITY.to_bits() || magnitudes.any(|bits| bits >= f32::INFINITY.to_bits()) {
-        return None;
-    }
-    Some(true)
+    let peak = frame.iter().map(|sample| sample.abs().to_bits()).max()?;
+    (peak < f32::INFINITY.to_bits()).then_some(peak > 1.0_f32.to_bits())
 }
 
 impl VoiceActivityDetector for EarshotVad {
