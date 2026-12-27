@@ -8,23 +8,26 @@ use vocabulary::{soundex_code, Candidate};
 #[cfg(test)]
 mod vocabulary_tests;
 
-/// Builds an n-gram string by cleaning and concatenating words
-///
-/// Strips punctuation from each word, lowercases, and joins without spaces.
-/// This allows matching "Charge B" against "ChargeBee".
-fn build_ngram(words: &[&str]) -> String {
-    words
-        .iter()
-        .map(|w| build_match_key(w))
-        .collect::<Vec<_>>()
-        .concat()
+fn build_match_key(word: &str) -> String {
+    let mut key = String::with_capacity(word.len());
+    append_match_key(&mut key, word);
+    key
 }
 
-fn build_match_key(word: &str) -> String {
-    word.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+fn append_match_key(key: &mut String, word: &str) {
+    if word.is_ascii() {
+        key.extend(
+            word.bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|b| b.to_ascii_lowercase() as char),
+        );
+    } else {
+        key.extend(
+            word.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase),
+        );
+    }
 }
 
 // Normalized keys contain only ASCII digits and lowercase letters.
@@ -98,7 +101,7 @@ fn is_supported_fuzzy_key(key: &str) -> bool {
 fn find_best_match<'a>(
     candidate: &str,
     custom_words: &'a [String],
-    custom_word_match_keys: &[CustomWordMatchKey],
+    custom_word_match_keys: &VocabularyIndex,
     threshold: f64,
 ) -> Option<(&'a String, f64)> {
     let pattern = Candidate::new(candidate)?;
@@ -111,17 +114,11 @@ fn find_best_match<'a>(
     let candidate_len = candidate.len();
     let phonetic = soundex_code(candidate);
     let characters = character_set(candidate);
-    for custom_word_key in custom_word_match_keys {
-        // Skip if lengths are too different (optimization + prevents over-matching)
-        // Use percentage-based check: max 25% length difference (prevents n-grams from
-        // matching significantly shorter custom words, e.g., "openaigpt" vs "openai")
+    for &slot in &custom_word_match_keys.by_len[candidate_len] {
+        let custom_word_key = &custom_word_match_keys.keys[slot];
         let custom_word_len = custom_word_key.key.len();
         let len_diff = candidate_len.abs_diff(custom_word_len) as f64;
         let max_len = candidate_len.max(custom_word_len) as f64;
-        let max_allowed_diff = (max_len * 0.25).max(2.0); // At least 2 chars difference allowed
-        if len_diff > max_allowed_diff {
-            continue;
-        }
 
         if candidate == custom_word_key.key && threshold > 0.0 {
             return Some((&custom_words[custom_word_key.word_index], 0.0));
@@ -151,27 +148,52 @@ fn find_best_match<'a>(
 }
 
 #[derive(Default)]
-struct CustomVocabulary {
-    words: Vec<String>,
-    keys: Arc<[CustomWordMatchKey]>,
+struct VocabularyIndex {
+    keys: Box<[CustomWordMatchKey]>,
+    by_len: Vec<Vec<usize>>,
 }
 
-fn custom_word_keys(words: &[String]) -> Arc<[CustomWordMatchKey]> {
+impl VocabularyIndex {
+    fn new(words: &[String]) -> Self {
+        let keys: Box<[_]> = words
+            .iter()
+            .enumerate()
+            .flat_map(|(index, word)| build_custom_word_match_keys(word, index))
+            .collect();
+        let mut by_len = vec![Vec::new(); Candidate::MAX_LEN + 1];
+        // Append in dictionary order so equal scores keep the first key.
+        for (slot, key) in keys.iter().enumerate() {
+            let len = key.key.len();
+            // Allow two edits or 25% of the longer length. For a longer
+            // candidate n, n - len <= n / 4 means n <= len + len / 3.
+            let first = len.saturating_sub(2.max(len / 4)).max(1);
+            let last = (len + 2.max(len / 3)).min(Candidate::MAX_LEN);
+            for bucket in by_len.iter_mut().take(last + 1).skip(first) {
+                bucket.push(slot);
+            }
+        }
+        Self { keys, by_len }
+    }
+}
+
+#[derive(Default)]
+struct CustomVocabulary {
+    words: Vec<String>,
+    index: Arc<VocabularyIndex>,
+}
+
+fn custom_word_keys(words: &[String]) -> Arc<VocabularyIndex> {
     static CACHE: Lazy<Mutex<CustomVocabulary>> = Lazy::new(Mutex::default);
     let mut cached = CACHE.lock().unwrap_or_else(|err| err.into_inner());
     // Key indices and ties depend on the exact order of the configured words.
     if cached.words != words {
         *cached = CustomVocabulary {
             words: words.to_vec(),
-            keys: words
-                .iter()
-                .enumerate()
-                .flat_map(|(index, word)| build_custom_word_match_keys(word, index))
-                .collect(),
+            index: Arc::new(VocabularyIndex::new(words)),
         };
     }
     // Keep this snapshot valid across settings changes without locking during matching.
-    Arc::clone(&cached.keys)
+    Arc::clone(&cached.index)
 }
 
 /// Applies custom word corrections to transcribed text using fuzzy matching
@@ -195,35 +217,54 @@ pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -
         return text.to_string();
     }
 
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mut result = Vec::new();
+    struct Fragment<'a> {
+        original: &'a str,
+        key: std::ops::Range<usize>,
+        prefix: &'a str,
+        suffix: &'a str,
+    }
+
+    // Normalize each fragment once. Byte offsets into this buffer let
+    // overlapping n-grams share their keys, including Unicode expansions.
+    let mut normalized = String::with_capacity(text.len());
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(|word| {
+            let start = normalized.len();
+            append_match_key(&mut normalized, word);
+            let (prefix, suffix) = extract_punctuation(word);
+            Fragment {
+                original: word,
+                key: start..normalized.len(),
+                prefix,
+                suffix,
+            }
+        })
+        .collect();
+    let mut result = String::with_capacity(text.len());
     let mut i = 0;
 
     while i < words.len() {
+        if i != 0 {
+            result.push(' ');
+        }
         let mut best_match: Option<(usize, &String, f64)> = None;
 
         // Consider n-grams up to three words and choose the closest match. A
         // longest-first match can consume a following ordinary word when both
         // candidates happen to share a Soundex code (for example,
         // "Charge B, che" matching "ChargeBee").
-        for n in (1..=3).rev() {
-            if i + n > words.len() {
-                continue;
-            }
-
-            let ngram_words = &words[i..i + n];
-            // Do not consume across a punctuation boundary. In
-            // "Charge B, che", the comma closes the candidate at "B,".
-            if ngram_words[..n.saturating_sub(1)]
-                .iter()
-                .any(|word| !extract_punctuation(word).1.is_empty())
-            {
-                continue;
-            }
-            let ngram = build_ngram(ngram_words);
+        // A trailing punctuation mark closes the candidate at that word.
+        let window = &words[i..words.len().min(i + 3)];
+        let limit = window
+            .iter()
+            .position(|word| !word.suffix.is_empty())
+            .map_or(window.len(), |end| end + 1);
+        for n in (1..=limit).rev() {
+            let ngram = &normalized[window[0].key.start..window[n - 1].key.end];
 
             if let Some((replacement, score)) =
-                find_best_match(&ngram, custom_words, &custom_word_match_keys, threshold)
+                find_best_match(ngram, custom_words, &custom_word_match_keys, threshold)
             {
                 let is_better = best_match
                     .as_ref()
@@ -235,23 +276,17 @@ pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -
         }
 
         if let Some((n, replacement, _)) = best_match {
-            let ngram_words = &words[i..i + n];
-            // Extract punctuation from first and last words of the n-gram.
-            let (prefix, _) = extract_punctuation(ngram_words[0]);
-            let (_, suffix) = extract_punctuation(ngram_words[n - 1]);
-
-            // Preserve case from first word.
-            let corrected = preserve_case_pattern(ngram_words[0], replacement);
-
-            result.push(format!("{}{}{}", prefix, corrected, suffix));
+            result.push_str(window[0].prefix);
+            result.push_str(&preserve_case_pattern(window[0].original, replacement));
+            result.push_str(window[n - 1].suffix);
             i += n;
         } else {
-            result.push(words[i].to_string());
+            result.push_str(words[i].original);
             i += 1;
         }
     }
 
-    result.join(" ")
+    result
 }
 
 /// Preserves the case pattern of the original word when applying a replacement
@@ -1115,7 +1150,7 @@ mod tests {
     #[test]
     fn test_apply_custom_words_trailing_number_not_doubled() {
         // Verify that trailing non-alpha chars (like numbers) aren't double-counted
-        // between build_ngram stripping them and extract_punctuation capturing them
+        // between normalization stripping them and extract_punctuation capturing them
         let text = "use GPT4 for this";
         let custom_words = vec!["GPT-4".to_string()];
         let result = apply_custom_words(text, &custom_words, 0.5);

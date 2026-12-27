@@ -24,7 +24,7 @@ fn check_pair(candidate: &str, key: &str) {
     let allowed = candidate.len().abs_diff(key.len()) as f64 <= (0.25 * longest).max(2.0);
     let score = distance as f64 / longest * if phonetic { 0.3 } else { 1.0 };
     let words = [key.to_string()];
-    let keys = build_custom_word_match_keys(key, 0);
+    let keys = VocabularyIndex::new(&words);
     for threshold in [0.0, 0.18, score, score.next_up(), 1.1] {
         assert_eq!(
             find_best_match(candidate, &words, &keys, threshold),
@@ -62,7 +62,7 @@ fn matches_reference_for_generated_pairs() {
 fn candidate_limit_does_not_limit_dictionary_keys() {
     for invalid in ["", "café", "東京", &"a".repeat(51), &"a".repeat(65)] {
         let words = [invalid.to_string()];
-        let keys = build_custom_word_match_keys(invalid, 0);
+        let keys = VocabularyIndex::new(&words);
         assert_eq!(find_best_match(invalid, &words, &keys, 1.0), None);
     }
     for len in [1, 2, 31, 32, 49, 50] {
@@ -117,4 +117,32 @@ fn concurrent_dictionaries_keep_their_own_indices() {
             });
         }
     });
+}
+
+#[test]
+fn length_buckets_match_original_filter_in_key_order() {
+    let mut words: Vec<_> = (1..=100).rev().map(|n| "a".repeat(n)).collect();
+    words.extend(["AT&T", "東京", "A-T-T"].map(String::from));
+    let index = VocabularyIndex::new(&words);
+    for n in 1..=Candidate::MAX_LEN {
+        let expected: Vec<_> = index
+            .keys
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, key)| {
+                let len = key.key.len();
+                (n.abs_diff(len) as f64 <= (0.25 * n.max(len) as f64).max(2.0)).then_some(slot)
+            })
+            .collect();
+        assert_eq!(index.by_len[n], expected, "candidate length {n}");
+    }
+}
+
+#[test]
+fn overlapping_fragments_preserve_unicode_and_stop_at_punctuation() {
+    let words = ["ChargeBee", "Key"].map(String::from);
+    assert_eq!(
+        apply_custom_words("İ 「charge bee」 Key。 charge, bee", &words, 0.01),
+        "İ 「ChargeBee」 Key。 charge, bee"
+    );
 }

@@ -42,8 +42,10 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    pub(super) const MAX_LEN: usize = 50;
+
     pub(super) fn new(key: &str) -> Option<Self> {
-        if key.len() > 50 || !super::is_supported_fuzzy_key(key) {
+        if key.len() > Self::MAX_LEN || !super::is_supported_fuzzy_key(key) {
             return None;
         }
         let mut masks = [0; 128];
