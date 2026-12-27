@@ -26,7 +26,7 @@ pub fn compile(package: &str) {
         ])
         .arg(out.join("libspectrum.a"))
         .status()
-        .expect("blood-fft requires Blood 0.0.23 on PATH");
+        .expect("blood-fft requires Blood 0.0.24 on PATH");
     assert!(status.success(), "Blood FFT build failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=spectrum");

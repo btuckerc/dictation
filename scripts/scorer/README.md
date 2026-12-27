@@ -1,7 +1,7 @@
 # Optional offline WER scorer
 
-From the repository root, run `scripts/scorer/build.sh` with Blood 0.0.23
-(installed under `~/.local/opt/blood-0.0.23` or on PATH) and `strip`.
+From the repository root, run `scripts/scorer/build.sh` with Blood 0.0.24
+(installed under `~/.local/opt/blood-0.0.24` or on PATH) and `strip`.
 The size-optimized local build uses `--opt z --lto full`. Run
 `python3 -m unittest scripts/test_evaluate_dictation.py` to check parity.
 Remove `scripts/scorer/.local/blood-score` to disable it. No app build is involved.

@@ -4,7 +4,7 @@ RustFFT remains the default. The prototype with the resampler linked was
 larger and slower (1,443,744 vs 1,367,616 bytes and 7.7 vs 1.7 µs per
 1024-sample frame). The resampler still needs RustFFT.
 
-For a native build, put Blood 0.0.23 on PATH and add `--features blood-fft`
+For a native build, put Blood 0.0.24 on PATH and add `--features blood-fft`
 to the app's Cargo command. The build uses the local toolchain and writes
 the static library into Cargo's output directory. Only the visualizer's
 256, 512, 1024 and 2048 sample transforms use Blood. Other sizes and
@@ -24,7 +24,7 @@ cargo test --locked --features blood-fft
 ```
 
 For a one-off run with Python 3, use these commands from the repository root.
-The second command also requires Blood 0.0.23 on PATH.
+The second command also requires Blood 0.0.24 on PATH.
 
 ```sh
 bun run test:spectrum:temp --offline
