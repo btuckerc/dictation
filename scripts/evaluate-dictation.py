@@ -70,23 +70,30 @@ def _simple_counts(ref: list[str], hyp: list[str]) -> dict[str, int] | None:
     # Consuming the iterator keeps repeated words in their original order.
     shorter, longer = (ref, hyp) if m < n else (hyp, ref)
     gap = len(longer) - len(shorter)
-    # The last word can only match inside the last gap+1 positions.
-    # If it cannot, the length bound is impossible. Check whether the
-    # rest still fits when we substitute the last word. At gap+1 edits
-    # an extra insertion/deletion pair cannot fit, so the counts are exact.
-    # Limit the temporary slice when the lengths differ substantially.
-    if gap <= 64 and shorter[-1] != longer[-1] and shorter[-1] not in longer[-gap - 1:-1]:
+    # The last word can only match in the last gap+1 positions.
+    # Skip the forward scan when a short window rules this out.
+    last_differs = shorter[-1] != longer[-1]
+    if not (gap <= 64 and last_differs and shorter[-1] not in longer[-gap - 1:-1]):
+        remaining = iter(longer)
+        for word in shorter:
+            if word not in remaining:
+                break
+        else:
+            return _edit_counts(m, n, gap, 0)
+
+    # A failed subsequence check proves at least gap+1 edits, even
+    # when repeated words made the last word look feasible. Reserve
+    # the last position for a substitution and fit the rest backwards.
+    # At gap+1 edits there is no room for an extra pair of indels.
+    if last_differs:
         words, remaining = reversed(shorter), reversed(longer)
         next(words)
         next(remaining)
-        substitutions = 1
-    else:
-        words, remaining = shorter, iter(longer)
-        substitutions = 0
-    for word in words:
-        if word not in remaining:
-            return None
-    return _edit_counts(m, n, gap + substitutions, substitutions)
+        for word in words:
+            if word not in remaining:
+                return None
+        return _edit_counts(m, n, gap + 1, 1)
+    return None
 
 
 def _common_edges(ref: list[str], hyp: list[str]) -> tuple[int, int]:
@@ -157,12 +164,43 @@ def _edit_bound(ref: list[str], hyp: list[str], m: int, n: int, limit: int) -> i
     return min(limit, cost + (m - i) + (n - j))
 
 
+def _phrase_bound(ref: list[str], hyp: list[str], m: int, n: int, limit: int) -> int:
+    """Try one skipped phrase followed by a diagonal alignment."""
+    i = 0
+    shorter = min(m, n)
+    while i < shorter and ref[i] == hyp[i]:
+        i += 1
+    if i + 4 > shorter:
+        return limit
+    # A shared four-word anchor is a hint only. Charge every skipped
+    # word, mismatch and trailing word, even if the anchor was misleading.
+    ref_anchor, hyp_anchor = ref[i:i + 4], hyp[i:i + 4]
+    for gap in range(2, min(limit, shorter // 2 + 1)):
+        if i + gap + 4 <= m and ref[i + gap] == hyp[i] and ref[i + gap:i + gap + 4] == hyp_anchor:
+            j = i
+            i += gap
+            break
+        if i + gap + 4 <= n and hyp[i + gap] == ref[i] and hyp[i + gap:i + gap + 4] == ref_anchor:
+            j = i + gap
+            break
+    else:
+        return limit
+    cost = gap + abs((m - i) - (n - j))
+    while cost < limit and i < m and j < n:
+        if ref[i] != hyp[j]:
+            cost += 1
+        i += 1
+        j += 1
+    return min(cost, limit)
+
+
 def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tuple[int, int]:
     """Return distance and substitutions for the untrimmed portions."""
     # Substituting at mismatches and appending or deleting the remainder
     # is one valid alignment. Every optimal path must reach its current
     # word offset and then the final offset within that many edits.
     below, upper = end_ref, end_hyp
+    limit = end_ref + end_hyp
     if end_ref >= 24 and end_hyp >= 24:
         mismatches = sum(ref[i] != hyp[i] for i in range(min(end_ref, end_hyp)))
         limit = abs(end_ref - end_hyp) + mismatches
@@ -170,6 +208,8 @@ def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tu
         # Skip the second scan when the initial band is already narrow.
         if mismatches > 4:
             limit = _edit_bound(ref, hyp, end_ref, end_hyp, limit)
+            if min(end_ref, end_hyp) >= 128 and limit > 32:
+                limit = _phrase_bound(ref, hyp, end_ref, end_hyp, limit)
         below = (limit + end_ref - end_hyp) // 2
         upper = (limit + end_hyp - end_ref) // 2
 
@@ -187,11 +227,12 @@ def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tu
         subs = [0] * (end_hyp + 1)
     columns = range(1, end_hyp + 1)
     banded = below < end_ref or upper < end_hyp
+    first, last = 0, upper
+    trim = banded and limit >= 16
     for i in range(end_ref):
         word = ref[i]
         if banded:
-            first = max(0, i - below)
-            last = min(end_hyp, i + upper + 1)
+            last = min(end_hyp, last + 1)
             columns = range(first + 1, last + 1)
             diagonal, diag_subs = distances[first], subs[first]
             left = i + 1 if i < below else unreachable
@@ -215,6 +256,20 @@ def _alignment(ref: list[str], hyp: list[str], end_ref: int, end_hyp: int) -> tu
             diagonal, diag_subs = above, subs[j]
             left = distances[j] = best
             left_subs = subs[j] = count
+
+        if banded:
+            if i >= below:
+                first += 1
+            if trim:
+                # Prefix distance never decreases along a diagonal.
+                # The length difference still to pay is constant there.
+                # Keep every edge that can tie the known edit script.
+                delta = end_hyp - end_ref + i + 1
+                while distances[first] + delta - first > limit:
+                    first += 1
+                while distances[last] + last - delta > limit:
+                    distances[last] = unreachable
+                    last -= 1
 
     return distances[-1], subs[-1]
 

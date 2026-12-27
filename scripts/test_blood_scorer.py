@@ -16,6 +16,16 @@ class BloodScorerTests(unittest.TestCase):
             with self.subTest(m=len(ref), n=len(hyp), tail=hyp[-7:]):
                 self.assertEqual(result, evaluator["_counts"](ref, hyp))
 
+    def test_first_column_survives_leading_deletions_and_a_final_change(self):
+        words = list(map(str, range(512)))
+        pairs = []
+        for gap in (1, 2, 15, 31, 32, 33, 64):
+            shifted = words[gap:-1] + ["changed"]
+            pairs.extend([(words, shifted), (shifted, words)])
+        for (ref, hyp), score in zip(pairs, evaluator["_blood_counts"](pairs), strict=True):
+            gap = abs(len(ref) - len(hyp))
+            self.assertEqual(score, evaluator["_edit_counts"](len(ref), len(hyp), gap + 1, 1))
+
     def test_certified_bounds_and_near_misses(self):
         words = list(map(str, range(256)))
         added = words[:20] + ["extra"] + words[20:] + ["extra"]

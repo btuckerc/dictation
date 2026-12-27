@@ -131,6 +131,16 @@ class BatchScoringTests(unittest.TestCase):
         self.assertIsNone(MODULE._simple_counts(list("abc"), list("caxb")))
         self.assertEqual(MODULE._simple_counts(list("abc"), list("abcx"))["errors"], 1)
 
+    def test_repeated_terminal_word_must_fit_after_the_entire_prefix(self):
+        short = ["first", "middle", "last"]
+        for gap in (1, 64, 65, 512):
+            long = ["first"] + ["last"] * gap + ["middle", "changed"]
+            for ref, hyp in ((short, long), (long, short)):
+                self.assertEqual(MODULE._simple_counts(ref, hyp),
+                                 MODULE._edit_counts(len(ref), len(hyp), gap + 1, 1))
+            long[-1] = "last"
+            self.assertEqual(MODULE._simple_counts(short, long)["errors"], gap)
+
     def test_common_suffix_keeps_lengths_and_tie_order(self):
         suffix = " Straße 東京" * 2000
         reference = "a b" + suffix

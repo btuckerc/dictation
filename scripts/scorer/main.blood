@@ -44,6 +44,14 @@ fn score(a: [u8], b: [u8]) -> u64 {
         }
     }
 
+    // Replacing every paired word and adjusting the length always
+    // costs at most the longer length. Even for dense changes this
+    // rules out corner cells without losing any optimal path.
+    if shorter >= 128 {
+        let longer = if m > n { m } else { n }
+        return bounded_score(a, b, m, n, longer)
+    }
+
     let cells = Vec.filled(n+1, 0u64)
     let row = cells.view_of_mut()
     for j in 0..n { row[j+1] = (j+1)*unit }
@@ -148,16 +156,16 @@ fn bounded_score(a: [u8], b: [u8], m: u64, n: u64, k: u64) -> u64 {
     let cells = Vec.filled(n+1, unreachable)
     let row = cells.view_of_mut()
     for j in 0..(upper+1) { row[j] = j*unit }
+    let start = 0u64
+    let end = upper
     for i in 1..(m+1) {
-        let start = 1u64
-        if i > below { start = i-below }
-        let end = i+upper
-        if end > n { end = n }
+        start += 1
+        if end < n { end += 1 }
+        if start > end { return unreachable }
         let diag = row[start-1]
         let left = unreachable
         if i <= below { left = i*unit }
         let word = std.bytes.load_u32_le(a, (i-1)*4)
-        let cheapest = unreachable
         for j in start..(end+1) {
             let above = row[j]
             let best = diag
@@ -168,11 +176,22 @@ fn bounded_score(a: [u8], b: [u8], m: u64, n: u64, k: u64) -> u64 {
             diag = above
             left = best
             row[j] = best
-            if best < cheapest { cheapest = best }
         }
         row[0] = i*unit
-        // Every qualifying path must cross this row at cost <= k.
-        if cheapest >= unreachable { return unreachable }
+        // Column zero can still feed the next diagonal after leading deletions.
+        if i <= below { start = 0 }
+        // Distance cannot decrease down a diagonal: a diagonal step
+        // adds zero or one, and either other parent is at most one
+        // cheaper. The remaining length difference is constant there.
+        // Retire diagonals that can no longer finish within k edits.
+        while start <= end && row[start]/unit + (n-start) > k + (m-i) {
+            start += 1
+        }
+        while start <= end && row[end]/unit + (m-i) > k + (n-end) {
+            row[end] = unreachable
+            end -= 1
+        }
+        if start > end { return unreachable }
     }
     row[n]
 }

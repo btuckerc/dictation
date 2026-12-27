@@ -12,10 +12,10 @@ case folding and normalization. Python scores exact matches, empty sides,
 equal-length pairs with at most two mismatches and subsequences locally.
 At most two mismatches make the diagonal optimal at every prefix, with
 ties favoring substitutions. A subsequence reaches the length difference
-with only insertions or only deletions. For a length gap up to 64, a
-last word outside every possible match rules out a subsequence. If the
-preceding words still fit before the last word, the gap plus one
-substitution is exact. Within an evaluation, an unchanged
+with only insertions or only deletions. If a subsequence is impossible,
+Python tries reserving the final position for a substitution. When the
+preceding words still fit in order, the gap plus one substitution is
+exact, even for large gaps or repeated final words. Within an evaluation, an unchanged
 reference and transcript for the same input reuse the previous candidate’s
 WER counts, without retaining token lists between candidates.
 
@@ -56,14 +56,26 @@ That concrete edit script bounds the search even when repeated words
 suggest a misleading match. The helper returns
 directly when the alignment attains the length difference or proves a
 single substitution. Otherwise dynamic programming selects the exact
-edits, using the full matrix if necessary. Run
+edits. At 128 words or more on both sides, even a dense comparison
+can use the longer length as a bound by substituting every paired word
+and inserting or deleting the remainder. Run
 `python3 -m unittest scripts/test_blood_scorer.py` after building to compare
 native counts against Python.
 
 The Python fallback bounds its search with the cost of replacing mismatched
 words in place and adjusting the length. When more than four positions
-disagree it also tries the greedy alignment and uses the tighter bound.
-Long rows store distances and substitution counts in fixed-width arrays.
+disagree it also tries the greedy alignment. For a bound above 32 on
+at least 128 words per side it also tries skipping a phrase, counting all
+mismatches and unmatched words as in the native helper. Long rows store
+distances and substitution counts in fixed-width arrays.
+
+Both implementations can narrow the search further after each row.
+Moving one step down a diagonal adds a word to each side. The edit
+distance cannot decrease and the remaining length difference stays
+constant. An edge whose cost plus the remaining length difference strictly
+exceeds the bound can never contribute to an optimal alignment. Keeping
+ties preserves the full edit breakdown. Python skips this extra check
+when the bound is below 16.
 
 In nine paired synthetic runs against `8fa3ecc` on Linux with Blood
 0.0.24, scoring 40 clips of 128 words with three final words replaced

@@ -45,6 +45,16 @@ def reference_counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
 
 
 class PythonScoringTests(unittest.TestCase):
+    def test_shrinking_band_keeps_ties_and_rejects_false_phrase_matches(self):
+        for size in (127, 128, 257):
+            ref = list(map(str, range(size)))
+            for hyp in (["x"] * 19 + ref[:-2] + ["a", "b"],
+                        ["x"] * 17 + ref[:-17],
+                        ["x", "x"] + ref[:4] + ["y"] * 16 + ref[:-22],
+                        ref[:10] + ["z"] * 35 + ref[10:-3] + ["w", "w", "w"]):
+                for a, b in ((ref, hyp), (hyp, ref)):
+                    self.assertEqual(counts(a, b), reference_counts(a, b))
+
     def test_greedy_bound_preserves_tie_order_after_shifts(self):
         for n in (24, 25, 128, 257):
             ref = list("abca" * n)[:n]
