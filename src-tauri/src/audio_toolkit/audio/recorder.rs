@@ -504,6 +504,22 @@ impl AudioRecorder {
         let writable_frames = producer.slots().min(frame_count);
         let written = if writable_frames == 0 {
             0
+        } else if channels == 2 && use_channel.is_none() {
+            // Mix each contiguous span separately so the loop can vectorize across frames.
+            let mut chunk = producer
+                .write_chunk(writable_frames)
+                .expect("the producer just reported this many writable slots");
+            let (first, second) = chunk.as_mut_slices();
+            let (mut input, _) = data.as_chunks::<2>();
+            for span in [first, second] {
+                let (samples, rest) = input.split_at(span.len());
+                for (out, &[left, right]) in span.iter_mut().zip(samples) {
+                    *out = (left.to_sample::<f32>() + right.to_sample::<f32>()) * 0.5;
+                }
+                input = rest;
+            }
+            chunk.commit_all();
+            writable_frames
         } else {
             let chunk = producer
                 .write_chunk_uninit(writable_frames)

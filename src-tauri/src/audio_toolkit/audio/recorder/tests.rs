@@ -143,6 +143,71 @@ fn callback_downmixes_or_selects_multichannel_input() {
 }
 
 #[test]
+fn stereo_matches_generic_average_across_formats_and_ring_wrap() {
+    fn check<T: cpal::SizedSample + Copy>(samples: &[T])
+    where
+        f32: cpal::FromSample<T>,
+    {
+        let transport = CaptureTransportState::default();
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(5);
+        // Leave two slots before wrap and three after it.
+        producer.push_entire_slice(&[0.0; 3]).unwrap();
+        consumer.pop_entire_slice(&mut [0.0; 3]).unwrap();
+
+        AudioRecorder::write_input_to_ring(samples, 2, None, &mut producer, &transport);
+        for frame in samples.as_chunks::<2>().0.iter().take(5) {
+            let expected = frame
+                .iter()
+                .map(|&sample| sample.to_sample::<f32>())
+                .sum::<f32>()
+                / 2.0;
+            assert_eq!(consumer.pop().unwrap().to_bits(), expected.to_bits());
+        }
+        assert!(consumer.is_empty());
+        // Six complete frames and a trailing sample. Only one frame was dropped.
+        assert_eq!(transport.overrun_samples.load(Ordering::Relaxed), 1);
+    }
+
+    check(&[
+        -0.0f32,
+        -0.0,
+        f32::MIN,
+        f32::MAX,
+        f32::from_bits(1),
+        0.0,
+        f32::MAX,
+        f32::MAX,
+        -0.125,
+        0.625,
+        1.0,
+        2.0,
+        3.0,
+    ]);
+    check(&[0u8, 255, 128, 128, 0, 0, 255, 255, 42, 13, 1, 2, 3]);
+    check(&[i8::MIN, i8::MAX, -1, 0, 1, 2, -3, 4, 5, -6, 7, 8, 9]);
+    check(&[i16::MIN, i16::MAX, -1, 0, 1, 2, -3, 4, 5, -6, 7, 8, 9]);
+    check(&[i32::MIN, i32::MAX, -1, 0, 1, 2, -3, 4, 5, -6, 7, 8, 9]);
+}
+
+#[test]
+fn callback_averages_all_channels_and_ignores_partial_frames() {
+    let transport = CaptureTransportState::default();
+    let (mut producer, mut consumer) = RingBuffer::new(4);
+    AudioRecorder::write_input_to_ring(
+        &[1.0f32, 2.0, 6.0, 4.0, 5.0],
+        3,
+        None,
+        &mut producer,
+        &transport,
+    );
+    AudioRecorder::write_input_to_ring(&[0.25f32, 0.75, 1.0], 2, None, &mut producer, &transport);
+    assert_eq!(consumer.pop().unwrap(), 3.0);
+    assert_eq!(consumer.pop().unwrap(), 0.5);
+    assert!(consumer.is_empty());
+    assert_eq!(transport.overrun_samples.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn callback_forwards_boundary_block_then_stays_silent_until_resumed() {
     let (mut producer, mut consumer) = RingBuffer::<f32>::new(8);
     let transport = CaptureTransportState::default();
