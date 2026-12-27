@@ -27,7 +27,20 @@ fn build_match_key(word: &str) -> String {
         .collect()
 }
 
+// Normalized keys contain only ASCII digits and lowercase letters.
+fn character_set(key: &str) -> u64 {
+    key.bytes().fold(0, |set, byte| {
+        let bit = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            10 + (byte.to_ascii_lowercase() - b'a')
+        };
+        set | (1u64 << bit)
+    })
+}
+
 struct CustomWordMatchKey {
+    characters: u64,
     word_index: usize,
     key: String,
     soundex: Option<u32>,
@@ -45,6 +58,7 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
         keys.push(CustomWordMatchKey {
             word_index,
             soundex: soundex_code(&primary_key),
+            characters: character_set(&primary_key),
             key: primary_key.clone(),
         });
     }
@@ -55,6 +69,7 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
             keys.push(CustomWordMatchKey {
                 word_index,
                 soundex: soundex_code(&expanded_key),
+                characters: character_set(&expanded_key),
                 key: expanded_key,
             });
         }
@@ -95,6 +110,7 @@ fn find_best_match<'a>(
     // n-gram, and skip edit distance when even the best score cannot win.
     let candidate_len = candidate.len();
     let phonetic = soundex_code(candidate);
+    let characters = character_set(candidate);
     for custom_word_key in custom_word_match_keys {
         // Skip if lengths are too different (optimization + prevents over-matching)
         // Use percentage-based check: max 25% length difference (prevents n-grams from
@@ -113,7 +129,12 @@ fn find_best_match<'a>(
         // Numeric keys never receive a phonetic boost.
         let phonetic_match = phonetic.is_some() && phonetic == custom_word_key.soundex;
         let weight = if phonetic_match { 0.3 } else { 1.0 };
-        let minimum = (len_diff / max_len) * weight;
+        // One edit can remove and introduce at most one distinct character
+        // each. A substitution can do both, so take the larger count.
+        let missing = (custom_word_key.characters & !characters).count_ones();
+        let extra = (characters & !custom_word_key.characters).count_ones();
+        let min_distance = len_diff.max(missing.max(extra) as f64);
+        let minimum = (min_distance / max_len) * weight;
         if minimum >= threshold || minimum >= best_score {
             continue;
         }
@@ -127,6 +148,30 @@ fn find_best_match<'a>(
     }
 
     best_match.map(|m| (m, best_score))
+}
+
+#[derive(Default)]
+struct CustomVocabulary {
+    words: Vec<String>,
+    keys: Arc<[CustomWordMatchKey]>,
+}
+
+fn custom_word_keys(words: &[String]) -> Arc<[CustomWordMatchKey]> {
+    static CACHE: Lazy<Mutex<CustomVocabulary>> = Lazy::new(Mutex::default);
+    let mut cached = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    // Key indices and ties depend on the exact order of the configured words.
+    if cached.words != words {
+        *cached = CustomVocabulary {
+            words: words.to_vec(),
+            keys: words
+                .iter()
+                .enumerate()
+                .flat_map(|(index, word)| build_custom_word_match_keys(word, index))
+                .collect(),
+        };
+    }
+    // Keep this snapshot valid across settings changes without locking during matching.
+    Arc::clone(&cached.keys)
 }
 
 /// Applies custom word corrections to transcribed text using fuzzy matching
@@ -145,16 +190,10 @@ fn find_best_match<'a>(
 /// # Returns
 /// The corrected text with custom words applied
 pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -> String {
+    let custom_word_match_keys = custom_word_keys(custom_words);
     if custom_words.is_empty() {
         return text.to_string();
     }
-
-    // Pre-compute normalized comparison keys to avoid repeated allocations.
-    let custom_word_match_keys: Vec<CustomWordMatchKey> = custom_words
-        .iter()
-        .enumerate()
-        .flat_map(|(index, word)| build_custom_word_match_keys(word, index))
-        .collect();
 
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut result = Vec::new();

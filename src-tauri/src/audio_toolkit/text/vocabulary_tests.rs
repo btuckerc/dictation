@@ -25,7 +25,7 @@ fn check_pair(candidate: &str, key: &str) {
     let score = distance as f64 / longest * if phonetic { 0.3 } else { 1.0 };
     let words = [key.to_string()];
     let keys = build_custom_word_match_keys(key, 0);
-    for threshold in [0.0, 0.18, score, 1.1] {
+    for threshold in [0.0, 0.18, score, score.next_up(), 1.1] {
         assert_eq!(
             find_best_match(candidate, &words, &keys, threshold),
             (allowed && score < threshold).then_some((&words[0], score)),
@@ -90,4 +90,31 @@ fn ties_keep_dictionary_order_and_exact_matches_require_positive_threshold() {
     assert_eq!(apply_custom_words("cot", &words, 0.18), "Cat");
     assert_eq!(apply_custom_words("cat", &words, 0.0), "cat");
     assert_eq!(apply_custom_words("cat", &words, f64::MIN_POSITIVE), "Cat");
+}
+
+#[test]
+fn vocabulary_tracks_in_place_edits_and_reordering() {
+    let mut words = ["蓝色", "AT&T", "AtAndT"].map(String::from);
+    let text = "「at and t」 蓝色";
+    assert_eq!(apply_custom_words(text, &words, 0.01), "「AT&T」 蓝色");
+    words.swap(1, 2);
+    assert_eq!(apply_custom_words(text, &words, 0.01), "「AtAndT」 蓝色");
+    words[1] = "different".into();
+    assert_eq!(apply_custom_words(text, &words, 0.01), "「AT&T」 蓝色");
+    assert_eq!(apply_custom_words(text, &[], 0.01), text);
+    assert_eq!(apply_custom_words(text, &words, 0.0), text);
+}
+
+#[test]
+fn concurrent_dictionaries_keep_their_own_indices() {
+    std::thread::scope(|scope| {
+        for (words, expected) in [(vec!["blue", "Cat"], "Cat"), (vec!["Cut"], "Cut")] {
+            scope.spawn(move || {
+                let words = words.into_iter().map(String::from).collect::<Vec<_>>();
+                for _ in 0..100 {
+                    assert_eq!(apply_custom_words("cot", &words, 0.18), expected);
+                }
+            });
+        }
+    });
 }
