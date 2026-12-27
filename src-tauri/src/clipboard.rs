@@ -808,13 +808,19 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
             #[cfg(target_os = "macos")]
             if settings.reliable_paste {
-                // Never queue Cmd+V against a mutable system clipboard. Only
-                // copy after the target accepts the entire selection edit.
-                crate::paste_tx::insert_selection(&text)?;
-                if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
-                    write_text_to_clipboard(&app_handle, &text)?;
-                }
-                return Ok(());
+                return crate::paste_tx::insert(
+                    &text,
+                    Duration::from_millis(paste_delay_ms),
+                    Duration::from_millis(paste_delay_after_ms),
+                    settings.clipboard_handling == ClipboardHandling::CopyToClipboard,
+                    || write_text_to_clipboard(&app_handle, &text),
+                    || {
+                        let chord = input::PasteChord::for_method(&paste_method)?;
+                        with_enigo(&app_handle, |enigo| {
+                            input::send_paste_chord(enigo, &chord, Duration::from_millis(100))
+                        })
+                    },
+                );
             }
             #[cfg(target_os = "windows")]
             if settings.reliable_paste {

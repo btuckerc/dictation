@@ -1,4 +1,4 @@
-//! Reliable Paste uses one Accessibility selection edit on macOS.
+//! macOS picks one insertion channel before issuing any edit.
 //! Windows uses delayed clipboard rendering and waits for a read receipt.
 
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::insert_selection;
+pub(crate) use macos::insert;
+#[cfg(target_os = "macos")]
+mod snapshot;
 #[cfg(target_os = "windows")]
 mod windows;
 

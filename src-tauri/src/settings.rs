@@ -532,7 +532,7 @@ pub struct AppSettings {
     pub paste_delay_ms: u64,
     #[serde(default = "default_paste_delay_after_ms")]
     pub paste_delay_after_ms: u64,
-    /// Use a macOS Accessibility edit or Windows delayed clipboard rendering.
+    /// Use app-aware insertion on macOS or delayed clipboard rendering on Windows.
     #[serde(default)]
     pub reliable_paste: bool,
     #[serde(default = "default_typing_tool")]
