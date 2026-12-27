@@ -14,6 +14,8 @@ mod input;
 mod llm_client;
 mod managers;
 mod memory;
+#[cfg(all(target_os = "macos", feature = "native-entry"))]
+mod native_entry;
 mod overlay;
 mod paste_tx;
 #[cfg(any(target_os = "macos", test))]

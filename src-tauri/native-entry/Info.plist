@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>dev.dictation.inputmethod.NativeEntry</string>
+    <key>CFBundleName</key><string>Dictation Native Entry</string>
+    <key>CFBundleExecutable</key><string>NativeEntry</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>LSBackgroundOnly</key><true/>
+    <key>InputMethodConnectionName</key><string>dev.dictation.inputmethod.NativeEntry_Connection</string>
+    <key>InputMethodServerControllerClass</key><string>DictationController</string>
+    <key>tsInputMethodCharacterRepertoireKey</key><array><string>Latn</string></array>
+    <key>tsInputMethodIsASCIICapable</key><true/>
+    <key>TISIntendedLanguage</key><string>en</string>
+    <key>tsInputMethodIconFileKey</key><string>icon.icns</string>
+</dict>
+</plist>

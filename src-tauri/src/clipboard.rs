@@ -767,12 +767,7 @@ fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool
     auto_submit && paste_method != PasteMethod::None
 }
 
-pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
-    let settings = get_settings(&app_handle);
-    let paste_method = settings.paste_method;
-    let paste_delay_ms = settings.paste_delay_ms;
-    let paste_delay_after_ms = settings.paste_delay_after_ms;
-
+pub(crate) fn format_output(text: String, settings: &crate::settings::AppSettings) -> String {
     // Punctuation first, so the trailing space lands after the period.
     let text = if settings.ensure_sentence_ending {
         crate::audio_toolkit::ensure_sentence_ending(&text)
@@ -781,11 +776,20 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
     };
 
     // Append trailing space if setting is enabled
-    let text = if settings.append_trailing_space {
+    if settings.append_trailing_space {
         format!("{} ", text)
     } else {
         text
-    };
+    }
+}
+
+pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
+    let settings = get_settings(&app_handle);
+    let paste_method = settings.paste_method;
+    let paste_delay_ms = settings.paste_delay_ms;
+    let paste_delay_after_ms = settings.paste_delay_after_ms;
+
+    let text = format_output(text, &settings);
 
     info!(
         "Using paste method: {:?}, delay before: {}ms, delay after: {}ms",
