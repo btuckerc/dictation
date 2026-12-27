@@ -1,5 +1,6 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::{Arc, Mutex};
 
 mod vocabulary;
 use vocabulary::{soundex_code, Candidate};
@@ -310,6 +311,26 @@ fn filler_patterns(words: &[impl AsRef<str>]) -> Vec<Regex> {
         .collect()
 }
 
+#[derive(Default)]
+struct CustomFillers {
+    words: Vec<String>,
+    patterns: Arc<[Regex]>,
+}
+
+fn custom_filler_patterns(words: &[String]) -> Arc<[Regex]> {
+    static CACHE: Lazy<Mutex<CustomFillers>> = Lazy::new(Mutex::default);
+    let mut cached = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    // Overlapping phrases make replacement order significant.
+    if cached.words != words {
+        *cached = CustomFillers {
+            words: words.to_vec(),
+            patterns: filler_patterns(words).into(),
+        };
+    }
+    // Release the lock before matching, even if another call changes settings.
+    Arc::clone(&cached.patterns)
+}
+
 static UNIVERSAL_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(UNIVERSAL_FILLER_WORDS));
 
 /// Filler words that are only safe to remove with evidence for the output
@@ -399,11 +420,10 @@ pub fn remove_filler_words(
         return text.to_string();
     }
 
-    // Keep the original replacement order. Only cache the fixed built-in lists.
     let custom;
     let (patterns, gated): (&[Regex], &[Regex]) = match custom_filler_words {
         Some(words) => {
-            custom = filler_patterns(words);
+            custom = custom_filler_patterns(words);
             (&custom, &[])
         }
         None => (
@@ -791,6 +811,49 @@ mod tests {
         let result = remove_filler_words(text, &language, &custom, false);
 
         assert_eq!(result, text);
+    }
+
+    #[test]
+    fn custom_fillers_follow_edits_and_phrase_order() {
+        let filter = |words: &[&str]| {
+            let custom = Some(words.iter().map(|word| word.to_string()).collect());
+            remove_filler_words(
+                "You know, um.",
+                &OutputLanguageEvidence::Unknown,
+                &custom,
+                true,
+            )
+        };
+        assert_eq!(filter(&["you know", "you"]), " um.");
+        assert_eq!(filter(&["you", "you know"]), " know, um.");
+        assert_eq!(filter(&["um", "you know"]), " ");
+        assert_eq!(filter(&[]), "You know, um.");
+        assert_eq!(filter(&["you know", "you"]), " um.");
+    }
+
+    #[test]
+    fn custom_fillers_preserve_unicode_boundaries_across_language_changes() {
+        let custom = Some(vec!["хм".to_string(), "a.b".to_string()]);
+        let text = "ХМ, хмель A.B. axb um";
+        for language in [
+            OutputLanguageEvidence::TranslatedToEnglish,
+            OutputLanguageEvidence::Unknown,
+            OutputLanguageEvidence::UserSelected("de".into()),
+        ] {
+            assert_eq!(
+                remove_filler_words(text, &language, &custom, true),
+                " хмель  axb um"
+            );
+        }
+        assert_eq!(
+            remove_filler_words(
+                text,
+                &OutputLanguageEvidence::TranslatedToEnglish,
+                &None,
+                true
+            ),
+            " хмель A.B. axb "
+        );
     }
 
     #[test]
