@@ -473,47 +473,6 @@ fn remove_ascii_english_fillers(text: &str) -> String {
     output
 }
 
-static MULTI_SPACE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s{2,}").unwrap());
-
-/// Collapses repeated words (3+ repetitions) to a single instance.
-/// E.g., "wh wh wh wh" -> "wh", "I I I I" -> "I"
-fn collapse_stutters(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return text.to_string();
-    }
-
-    let mut result: Vec<&str> = Vec::new();
-    let mut i = 0;
-
-    while i < words.len() {
-        let word = words[i];
-        let word_lower = word.to_lowercase();
-
-        if word_lower.chars().all(|c| c.is_alphabetic()) {
-            // Count consecutive repetitions (case-insensitive)
-            let mut count = 1;
-            while i + count < words.len() && words[i + count].to_lowercase() == word_lower {
-                count += 1;
-            }
-
-            // If 3+ repetitions, collapse to single instance
-            if count >= 3 {
-                result.push(word);
-                i += count;
-            } else {
-                result.push(word);
-                i += 1;
-            }
-        } else {
-            result.push(word);
-            i += 1;
-        }
-    }
-
-    result.join(" ")
-}
-
 /// Removes filler words from transcription output when enabled.
 ///
 /// Built-in removal is two-tiered: [`UNIVERSAL_FILLER_WORDS`] apply regardless
@@ -613,15 +572,40 @@ pub fn normalize_transcription_output(text: &str) -> String {
 }
 
 fn normalize_unicode(text: &str) -> String {
-    let mut normalized = collapse_stutters(text);
-
-    // Clean up multiple spaces to single space
-    normalized = MULTI_SPACE_PATTERN
-        .replace_all(&normalized, " ")
-        .to_string();
-
-    // Trim leading/trailing whitespace
-    normalized.trim().to_string()
+    let mut output = String::with_capacity(text.len());
+    let mut first = "";
+    let mut first_lower = String::new();
+    let mut first_end = 0;
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        // After a matching alphabetic pair, known spellings need no more allocations.
+        if count >= 2 && (word == first || word == first_lower) {
+            output.truncate(first_end);
+            continue;
+        }
+        // Whole-word lowercasing handles contextual forms like Greek final sigma.
+        // Check alphabeticity after lowercasing since İ expands to i plus a mark.
+        let lower = word.to_lowercase();
+        if lower == first_lower && (count >= 2 || lower.chars().all(char::is_alphabetic)) {
+            count += 1;
+            if count >= 3 {
+                output.truncate(first_end);
+                continue;
+            }
+        } else {
+            first = word;
+            first_lower = lower;
+            count = 1;
+        }
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(word);
+        if count == 1 {
+            first_end = output.len();
+        }
+    }
+    output
 }
 
 /// Characters that already end a sentence (or deliberately end the text), in
@@ -845,6 +829,72 @@ mod tests {
     }
 
     #[test]
+    fn unicode_stutters_use_whole_word_lowercase_and_keep_original_spellings() {
+        for (input, expected) in [
+            ("\u{85}\u{a0}\u{2003}\u{3000}", ""),
+            ("É\u{2028}é  中文 中文 中文 É é É é", "É é 中文 É"),
+            ("ΟΣ ος ΟΣ οσ οσ", "ΟΣ οσ οσ"),
+            ("İ İ İ i\u{307} é! É! é!", "İ İ İ i\u{307} é! É! é!"),
+        ] {
+            assert_eq!(normalize_transcription_output(input), expected, "{input:?}");
+        }
+    }
+
+    // Keep the original algorithm as an independent oracle for both paths.
+    static MULTI_SPACE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s{2,}").unwrap());
+
+    /// Collapses repeated words (3+ repetitions) to a single instance.
+    /// E.g., "wh wh wh wh" -> "wh", "I I I I" -> "I"
+    fn collapse_stutters(text: &str) -> String {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            return text.to_string();
+        }
+
+        let mut result: Vec<&str> = Vec::new();
+        let mut i = 0;
+
+        while i < words.len() {
+            let word = words[i];
+            let word_lower = word.to_lowercase();
+
+            if word_lower.chars().all(|c| c.is_alphabetic()) {
+                // Count consecutive repetitions (case-insensitive)
+                let mut count = 1;
+                while i + count < words.len() && words[i + count].to_lowercase() == word_lower {
+                    count += 1;
+                }
+
+                // If 3+ repetitions, collapse to single instance
+                if count >= 3 {
+                    result.push(word);
+                    i += count;
+                } else {
+                    result.push(word);
+                    i += 1;
+                }
+            } else {
+                result.push(word);
+                i += 1;
+            }
+        }
+
+        result.join(" ")
+    }
+
+    fn original_normalization(text: &str) -> String {
+        let mut normalized = collapse_stutters(text);
+
+        // Clean up multiple spaces to single space
+        normalized = MULTI_SPACE_PATTERN
+            .replace_all(&normalized, " ")
+            .to_string();
+
+        // Trim leading/trailing whitespace
+        normalized.trim().to_string()
+    }
+
+    #[test]
     fn generated_normalization_matches_original_unicode_and_regex_path() {
         let mut seed = 1199u32;
         let mut next = |limit: usize| {
@@ -871,7 +921,7 @@ mod tests {
             }
             assert_eq!(
                 normalize_transcription_output(&input),
-                normalize_unicode(&input),
+                original_normalization(&input),
                 "{input:?}"
             );
         }
