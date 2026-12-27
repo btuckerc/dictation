@@ -69,27 +69,57 @@ def _simple_counts(ref: list[str], hyp: list[str]) -> dict[str, int] | None:
     # A subsequence attains the length lower bound with only indels.
     # Consuming the iterator keeps repeated words in their original order.
     shorter, longer = (ref, hyp) if m < n else (hyp, ref)
-    remaining = iter(longer)
-    for word in shorter:
+    gap = len(longer) - len(shorter)
+    # The last word can only match inside the last gap+1 positions.
+    # If it cannot, the length bound is impossible. Check whether the
+    # rest still fits when we substitute the last word. At gap+1 edits
+    # an extra insertion/deletion pair cannot fit, so the counts are exact.
+    # Limit the temporary slice when the lengths differ substantially.
+    if gap <= 64 and shorter[-1] != longer[-1] and shorter[-1] not in longer[-gap - 1:-1]:
+        words, remaining = reversed(shorter), reversed(longer)
+        next(words)
+        next(remaining)
+        substitutions = 1
+    else:
+        words, remaining = shorter, iter(longer)
+        substitutions = 0
+    for word in words:
         if word not in remaining:
             return None
-    return _edit_counts(m, n, abs(m - n), 0)
+    return _edit_counts(m, n, gap + substitutions, substitutions)
+
+
+def _common_edges(ref: list[str], hyp: list[str]) -> tuple[int, int]:
+    # A shared prefix of length p initializes row p and column p
+    # exactly like an empty prefix. Each boundary costs only the
+    # length difference with zero substitutions. The remaining cells
+    # therefore have identical parents and tie choices. Every matching
+    # suffix word takes the preferred diagonal during traceback.
+    limit = min(len(ref), len(hyp))
+    start = 0
+    while start < limit and ref[start] == hyp[start]:
+        start += 1
+    tail = 0
+    while tail < limit - start and ref[-1 - tail] == hyp[-1 - tail]:
+        tail += 1
+    return start, tail
 
 
 def _aligned_counts(ref: list[str], hyp: list[str]) -> dict[str, int]:
     """Score a pair that _simple_counts could not resolve."""
-    # The diagonal wins every trailing match, including ties. Removing
-    # equal prefixes instead could change the reported edit breakdown.
     m, n = len(ref), len(hyp)
-    end_ref, end_hyp = m, n
-    while end_ref and end_hyp and ref[end_ref - 1] == hyp[end_hyp - 1]:
-        end_ref -= 1
-        end_hyp -= 1
-
+    start, tail = _common_edges(ref, hyp)
+    end_ref, end_hyp = m - start - tail, n - start - tail
     if end_hyp == 1 or end_ref == 1:
-        # A match anywhere in the remaining prefix would have made
+        # A match anywhere in the remaining span would have made
         # this a subsequence, already handled by _simple_counts.
         return _edit_counts(m, n, max(end_ref, end_hyp), 1)
+    # Direct callers own their lists. Only copy a middle that removes
+    # at least as many prefix entries as the copies would retain.
+    if start and end_ref + end_hyp <= 2 * start:
+        ref, hyp = ref[start:m - tail], hyp[start:n - tail]
+    else:
+        end_ref, end_hyp = m - tail, n - tail
     distance, substitutions = _alignment(ref, hyp, end_ref, end_hyp)
     return _edit_counts(m, n, distance, substitutions)
 
@@ -262,7 +292,22 @@ def _batch_wer(rows: list[dict[str, Any]], previous: list[dict[str, Any]] | None
         if simple is not None:
             row["wer"] = _normalize(simple)
         else:
-            pending.append(row)
+            # These token lists belong to this batch. Drop equal edges
+            # before sizing the batch and building the native payload.
+            start, tail = _common_edges(ref, hyp)
+            if tail:
+                del ref[-tail:], hyp[-tail:]
+            if start:
+                # Keep small prefixes that would move a near-boundary
+                # pair out of a wider native search budget and force a
+                # full matrix. The helper already trims matching tails.
+                shorter = min(len(ref), len(hyp))
+                if start * 2 < shorter and (shorter - start < 512 <= shorter
+                                             or shorter - start < 128 <= shorter):
+                    start = 0
+                else:
+                    del ref[:start], hyp[:start]
+            pending.append((row, start + tail))
             pairs.append((ref, hyp))
     del prior  # Release the lookup before allocating the native payload.
     if not pairs:
@@ -277,7 +322,9 @@ def _batch_wer(rows: list[dict[str, Any]], previous: list[dict[str, Any]] | None
             pass  # Optional accelerator unavailable or incompatible.
     if counts is None:
         counts = [_aligned_counts(a, b) for a, b in pairs]
-    for row, score in zip(pending, counts):
+    for (row, skipped), score in zip(pending, counts):
+        score["reference_words"] += skipped
+        score["hypothesis_words"] += skipped
         row["wer"] = _normalize(score)
 
 
@@ -314,9 +361,11 @@ def protected_term_recall(transcript: str, protected_terms: Iterable[str]) -> di
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
+    buffer = bytearray(64 * 1024)
+    view = memoryview(buffer)
+    with path.open("rb", buffering=0) as handle:
+        while size := handle.readinto(buffer):
+            digest.update(view[:size])
     return digest.hexdigest()
 
 

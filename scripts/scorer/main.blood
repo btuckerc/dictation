@@ -33,6 +33,11 @@ fn score(a: [u8], b: [u8]) -> u64 {
                 let result = bounded_score(a, b, m, n, 32)
                 if result/unit <= 32 { return result }
             }
+            // One-word lookahead can miss an entire inserted phrase.
+            // Try a concrete shifted alignment before the full matrix.
+            if width > budget && shorter >= 512 {
+                width = block_bound(a, b, m, n, budget)
+            }
             if width <= budget {
                 return bounded_score(a, b, m, n, width)
             }
@@ -87,6 +92,45 @@ fn edit_bound(a: [u8], b: [u8], m: u64, n: u64, budget: u64) -> u64 {
         j += 1
     }
     cost + (m-i) + (n-j)
+}
+
+// Look for four matching words after the first disagreement. A false
+// anchor can only make the bound looser: charge every skipped word,
+// every aligned mismatch, and all remaining words on the longer side.
+fn block_bound(a: [u8], b: [u8], m: u64, n: u64, budget: u64) -> u64 {
+    let i = 0u64
+    while i < m && i < n && std.bytes.load_u32_le(a,i*4) == std.bytes.load_u32_le(b,i*4) { i += 1 }
+    let j = i
+    let gap = 2u64
+    while gap <= budget {
+        if i+gap+4 <= m && j+4 <= n && same_four(a, b, i+gap, j) {
+            i += gap
+            break
+        }
+        if j+gap+4 <= n && i+4 <= m && same_four(a, b, i, j+gap) {
+            j += gap
+            break
+        }
+        gap += 1
+    }
+    if gap > budget { return budget+1 }
+    let cost = gap
+    while i < m && j < n {
+        if std.bytes.load_u32_le(a,i*4) != std.bytes.load_u32_le(b,j*4) {
+            cost += 1
+            if cost > budget { return cost }
+        }
+        i += 1
+        j += 1
+    }
+    cost + (m-i) + (n-j)
+}
+
+fn same_four(a: [u8], b: [u8], i: u64, j: u64) -> bool {
+    for k in 0..4 {
+        if std.bytes.load_u32_le(a,(i+k)*4) != std.bytes.load_u32_le(b,(j+k)*4) { return false }
+    }
+    true
 }
 
 // Only insertions and deletions change displacement, so all paths costing

@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -93,6 +94,43 @@ class EvaluationMetricsTests(unittest.TestCase):
 
 
 class BatchScoringTests(unittest.TestCase):
+    def test_digest_partial_final_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture"
+            for size in (0, 1, 65535, 65536, 65537, 2 * 65536 + 37):
+                data = (bytes(range(256)) * 513)[:size]
+                path.write_bytes(data)
+                self.assertEqual(MODULE.sha256_file(path), hashlib.sha256(data).hexdigest())
+
+    def test_trim_before_dispatch_keeps_original_lengths_and_ties(self):
+        prefix, tail = "Straße 東京 " * 80, " café stop" * 60
+        a, b = list("aaabaab"), list("bbaaaba")
+        pairs = [(a, b), (b, a)]
+        rows = [dict(reference=prefix + " ".join(x) + tail,
+                     raw_transcript=prefix.casefold() + " ".join(y) + tail.upper()) for x, y in pairs]
+        expected = [MODULE.normalized_wer(r["reference"], r["raw_transcript"]) for r in rows]
+        with patch.object(MODULE, "_SCORER", MODULE_PATH), patch.object(MODULE, "_blood_counts") as native:
+            MODULE._batch_wer(rows)
+            native.assert_not_called()
+            self.assertEqual([r["wer"] for r in rows], expected)
+            native.side_effect = ValueError("bad response")
+            with patch.object(MODULE, "_MIN_CELLS", 1):
+                MODULE._batch_wer(rows)
+            native.assert_called_once_with(pairs)
+        self.assertEqual([r["wer"] for r in rows], expected)
+        self.assertEqual(rows[0]["wer"]["reference_words"], 287)
+
+    def test_terminal_substitution_requires_room_for_the_prefix(self):
+        for gap in (1, 2, 63, 64, 65):
+            short = ["a", "b", "c"]
+            long = ["a"] + ["x"] * gap + ["b", "changed"]
+            for x, y in ((short, long), (long, short)):
+                self.assertEqual(MODULE._counts(x, y), MODULE._edit_counts(len(x), len(y), gap + 1, 1))
+        # The last word occurs only too early. Reserving the final
+        # position also leaves no match for the penultimate word.
+        self.assertIsNone(MODULE._simple_counts(list("abc"), list("caxb")))
+        self.assertEqual(MODULE._simple_counts(list("abc"), list("abcx"))["errors"], 1)
+
     def test_common_suffix_keeps_lengths_and_tie_order(self):
         suffix = " Straße 東京" * 2000
         reference = "a b" + suffix

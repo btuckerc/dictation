@@ -66,6 +66,15 @@ class BloodScorerTests(unittest.TestCase):
         pairs.extend([(words, words), ([], words), (words, []), ([], [])])
         self.assert_parity(pairs)
 
+    def test_shifted_blocks_and_false_anchors(self):
+        words = list(map(str, range(520)))
+        added = words[:20] + ["added"] * 65 + words[20:-1] + ["end"]
+        moved = ["new"] * 36 + words[:-36]
+        # A matching four-word sequence need not be the best alignment.
+        false_start = ["new", "new"] + words[:4] + ["new"] * 44 + words[:-50]
+        self.assert_parity([(x, y) for changed in (added, moved, false_start)
+                            for x, y in ((words, changed), (changed, words))])
+
     def test_displacement_limits_and_wider_retry(self):
         words = list(map(str, range(512)))
         # A displacement of 16 followed by a return to zero costs 32.

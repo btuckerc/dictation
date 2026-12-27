@@ -12,12 +12,22 @@ case folding and normalization. Python scores exact matches, empty sides,
 equal-length pairs with at most two mismatches and subsequences locally.
 At most two mismatches make the diagonal optimal at every prefix, with
 ties favoring substitutions. A subsequence reaches the length difference
-with only insertions or only deletions. Within an evaluation, an unchanged
+with only insertions or only deletions. For a length gap up to 64, a
+last word outside every possible match rules out a subsequence. If the
+preceding words still fit before the last word, the gap plus one
+substitution is exact. Within an evaluation, an unchanged
 reference and transcript for the same input reuse the previous candidate’s
 WER counts, without retaining token lists between candidates.
 
-Remaining pairs with at least 10,000 total word
-comparisons (sum of reference length times hypothesis length) amortize
+Before dispatch, Python removes shared word prefixes and suffixes and
+restores both full lengths before normalization. At a shared prefix
+boundary the initial row and column cost only insertions or deletions.
+The remaining cells retain the same choices on ties. Matching suffixes
+take the preferred diagonal during traceback. Small prefixes that would
+cross a native search threshold at 128 or 512 words stay in the batch.
+
+Remaining pairs with at least 10,000 total word comparisons (sum of the
+remaining reference length times hypothesis length) amortize
 process startup in synthetic trials. Smaller batches, payloads over 16 MB,
 missing helpers, timeouts (30 s), process errors and invalid responses use
 the Python scorer for all remaining pairs.
@@ -38,7 +48,12 @@ insertions and deletions. Its budget is a quarter of the shorter length
 below 128 words, 32 edits up to 511 words, then half the shorter length.
 On longer pairs, a greedy alignment can miss a cheap shift. When the bound
 exceeds 32 edits and both sides have at least 128 words, the scorer still
-tries a 32-edit band if the length difference permits. The helper returns
+tries a 32-edit band if the length difference permits. When the greedy
+bound exceeds its budget and both sides have at least 512 words, the
+helper looks for four matching words after a skipped block. It charges
+the skipped words, all later mismatches and the unmatched remainder.
+That concrete edit script bounds the search even when repeated words
+suggest a misleading match. The helper returns
 directly when the alignment attains the length difference or proves a
 single substitution. Otherwise dynamic programming selects the exact
 edits, using the full matrix if necessary. Run
@@ -49,3 +64,11 @@ The Python fallback bounds its search with the cost of replacing mismatched
 words in place and adjusting the length. When more than four positions
 disagree it also tries the greedy alignment and uses the tighter bound.
 Long rows store distances and substitution counts in fixed-width arrays.
+
+In nine paired synthetic runs against `8fa3ecc` on Linux with Blood
+0.0.24, scoring 40 clips of 128 words with three final words replaced
+took a median 3.44 → 1.70 ms including tokenization and helper startup
+when used. Peak traced Python allocations fell from 679 to 37 KB.
+Inserting 100 words into a 4,000-word clip and changing its last word
+took 19.08 → 3.55 ms. Dense random replacements on the same clip length
+took 18.74 → 18.68 ms. These measure offline scoring only.
