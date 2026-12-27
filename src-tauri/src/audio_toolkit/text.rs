@@ -489,6 +489,40 @@ pub fn remove_filler_words(
 /// Kept separate from [`remove_filler_words`] so disabling filler deletion
 /// does not also disable the existing repeated-word and whitespace cleanup.
 pub fn normalize_transcription_output(text: &str) -> String {
+    if !text.is_ascii() {
+        return normalize_unicode(text);
+    }
+
+    // Joining tokens with a single space also handles trimming and empty input.
+    // split_whitespace includes vertical tabs, unlike split_ascii_whitespace.
+    let mut output = String::with_capacity(text.len());
+    let mut first = "";
+    let mut first_end = 0;
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        if word.eq_ignore_ascii_case(first) && word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            count += 1;
+            if count >= 3 {
+                // Keep both spellings until the third occurrence confirms a stutter.
+                output.truncate(first_end);
+                continue;
+            }
+        } else {
+            first = word;
+            count = 1;
+        }
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(word);
+        if count == 1 {
+            first_end = output.len();
+        }
+    }
+    output
+}
+
+fn normalize_unicode(text: &str) -> String {
     let mut normalized = collapse_stutters(text);
 
     // Clean up multiple spaces to single space
@@ -676,6 +710,51 @@ mod tests {
         let text = "This is a completely normal sentence.";
         let result = filter_transcription_output(text, "en", &None);
         assert_eq!(result, "This is a completely normal sentence.");
+    }
+
+    #[test]
+    fn normalization_preserves_spelling_and_word_boundaries() {
+        for (input, expected) in [
+            (" \x0b\x0c\t\r\n", ""),
+            ("  No\x0bNO\tgo Go GO go  YES yes", "No NO go YES yes"),
+            ("a! A! a! 1 1 1", "a! A! a! 1 1 1"),
+            ("K\u{a0}K k É é", "K É é"),
+        ] {
+            assert_eq!(normalize_transcription_output(input), expected);
+        }
+    }
+
+    #[test]
+    fn generated_normalization_matches_original_unicode_and_regex_path() {
+        let mut seed = 1199u32;
+        let mut next = |limit: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 10) as usize % limit
+        };
+        let words = [
+            "a", "La", "test", "a,", "1", "can't", "", "a\0", "é", "İ", "中文", "A\u{301}",
+        ];
+        let spaces = ["", " ", "  ", "\t", "\r\n", "\x0b", "\x0c", "\u{2003}"];
+        for i in 0..5000 {
+            let unicode = i % 5 == 0;
+            let mut input = String::new();
+            for _ in 0..next(30) {
+                let word = words[next(if unicode { words.len() } else { 8 })];
+                for _ in 0..next(7) {
+                    input.push_str(spaces[next(if unicode { spaces.len() } else { 7 })]);
+                    if next(2) == 0 {
+                        input.push_str(word);
+                    } else {
+                        input.push_str(&word.to_ascii_uppercase());
+                    }
+                }
+            }
+            assert_eq!(
+                normalize_transcription_output(&input),
+                normalize_unicode(&input),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
