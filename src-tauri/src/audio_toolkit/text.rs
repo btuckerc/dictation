@@ -341,6 +341,8 @@ const UNIVERSAL_FILLER_WORDS: &[&str] = &[
     "uh", "uhm", "umm", "uhh", "uhhh", "ehh", "ehm", "ahm", "hmm", "hm", "mmm", "хм", "ммм",
 ];
 
+const ENGLISH_FILLER_WORDS: &[&str] = &["um", "ah", "eh", "ha"];
+
 fn filler_patterns(words: &[impl AsRef<str>]) -> Vec<Regex> {
     words
         .iter()
@@ -375,11 +377,10 @@ static UNIVERSAL_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(UNIVE
 /// Filler words that are only safe to remove with evidence for the output
 /// language, because the same token is a real word elsewhere (e.g. Portuguese
 /// "um" = "a/an", German "um" = "at/around", Spanish "ha" = "has").
-fn gated_filler_words_for_language(lang: &str) -> &'static [Regex] {
-    static EN: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(&["um", "ah", "eh", "ha"]));
+fn gated_filler_words_for_language(base_lang: &str) -> &'static [Regex] {
+    static EN: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(ENGLISH_FILLER_WORDS));
     static DE: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(&["äh", "ähm"]));
     static FR: Lazy<Vec<Regex>> = Lazy::new(|| filler_patterns(&["euh"]));
-    let base_lang = lang.split(&['-', '_'][..]).next().unwrap_or(lang);
 
     match base_lang {
         "en" => &EN,
@@ -387,6 +388,54 @@ fn gated_filler_words_for_language(lang: &str) -> &'static [Regex] {
         "fr" => &FR,
         _ => &[],
     }
+}
+
+fn is_english_filler(word: &[u8]) -> bool {
+    match word {
+        [a, b] => matches!(
+            &[a.to_ascii_lowercase(), b.to_ascii_lowercase()],
+            b"uh" | b"hm" | b"um" | b"ah" | b"eh" | b"ha"
+        ),
+        [a, b, c] => matches!(
+            &[
+                a.to_ascii_lowercase(),
+                b.to_ascii_lowercase(),
+                c.to_ascii_lowercase()
+            ],
+            b"uhm" | b"umm" | b"uhh" | b"ehh" | b"ehm" | b"ahm" | b"hmm" | b"mmm"
+        ),
+        _ => word.eq_ignore_ascii_case(b"uhhh"),
+    }
+}
+
+// On ASCII input, regex word boundaries delimit runs of letters, digits and
+// underscores. Each built-in match consumes at most one following comma or period.
+fn remove_ascii_english_fillers(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut output = String::with_capacity(bytes.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_word(bytes[i]) {
+            i += 1;
+        }
+        if is_english_filler(&bytes[start..i]) {
+            output.push_str(&text[copied..start]);
+            if matches!(bytes.get(i), Some(b',' | b'.')) {
+                i += 1;
+            }
+            copied = i;
+        }
+    }
+    output.push_str(&text[copied..]);
+    output
 }
 
 static MULTI_SPACE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s{2,}").unwrap());
@@ -465,13 +514,19 @@ pub fn remove_filler_words(
             custom = custom_filler_patterns(words);
             (&custom, &[])
         }
-        None => (
-            &UNIVERSAL_PATTERNS,
-            language
+        None => {
+            let base_lang = language
                 .language()
-                .map(gated_filler_words_for_language)
-                .unwrap_or_default(),
-        ),
+                .and_then(|lang| lang.split(['-', '_']).next())
+                .unwrap_or_default();
+            if base_lang == "en" && text.is_ascii() {
+                return remove_ascii_english_fillers(text);
+            }
+            (
+                &UNIVERSAL_PATTERNS,
+                gated_filler_words_for_language(base_lang),
+            )
+        }
     };
 
     let mut filtered = text.to_string();
@@ -661,6 +716,36 @@ mod tests {
         let custom_words = vec![];
         let result = apply_custom_words(text, &custom_words, 0.5);
         assert_eq!(result, "hello world");
+    }
+
+    #[test]
+    fn ascii_english_fillers_match_ordered_regexes() {
+        let language = OutputLanguageEvidence::UserSelected("en_US".into());
+        let patterns = UNIVERSAL_PATTERNS
+            .iter()
+            .chain(gated_filler_words_for_language("en"));
+        let check = |text: &str| {
+            let expected = patterns
+                .clone()
+                .fold(text.to_owned(), |s, re| re.replace_all(&s, "").into_owned());
+            assert_eq!(
+                remove_filler_words(text, &language, &None, true),
+                expected,
+                "{text:?}"
+            );
+        };
+        for word in UNIVERSAL_FILLER_WORDS
+            .iter()
+            .filter(|word| word.is_ascii())
+            .chain(ENGLISH_FILLER_WORDS)
+        {
+            check(&format!(
+                "{word},{}..'{word}' _{word} {word}2 x{word} {word}_ {word}!",
+                word.to_ascii_uppercase()
+            ));
+        }
+        check("Um,uh.HA...eh? uhhh-uhhhh \tHm\nAhm,.,mmm");
+        check("café-um хм ммм uhé um\u{301}");
     }
 
     #[test]
