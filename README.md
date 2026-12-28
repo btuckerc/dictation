@@ -13,6 +13,17 @@ Private, Mac-first technical dictation, built on [Handy v0.9.7](https://github.c
 
 “Accurate” names the vocabulary-aware preset; it is not a promise that it wins on every utterance. [Measured baseline and limitations](docs/benchmark-baseline.md). The CLI screening is encouraging; real microphone accuracy, full recording-to-paste latency, battery use, and non-Mac builds still need acceptance testing.
 
+## Which shortcut keeps my transcript on my Mac?
+
+After downloading a model, use **Option+Space** for plain dictation. Both
+presets recognize speech locally. To fix a recurring spelling without a
+server, add a rule under **Dictionary → Replacements**.
+
+**Option+Shift+Space** requests cleanup. If you configure a network
+endpoint, that shortcut sends it the transcript. A timeout can leave
+you with the original text even after the request went out. These are
+the [default Mac shortcuts](#use).
+
 ## Download for Mac
 
 Download the Apple Silicon ZIP from [the latest GitHub release](https://github.com/btuckerc/dictation/releases/latest), unzip it, and move **Dictation.app** to **Applications**. Quit an older copy before replacing it.
