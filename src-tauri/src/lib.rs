@@ -341,11 +341,14 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // Create the recording overlay window (hidden by default)
     utils::create_recording_overlay(app_handle);
 
-    // Warm the local Fast preset only for users who retain it between
+    // Warm low-latency streaming presets for users who retain them between
     // sessions. Preloading VAD creates the processor without opening the mic.
     #[cfg(target_os = "macos")]
     if settings.onboarding_completed
-        && settings.selected_model == dictation::FAST_MODEL
+        && matches!(
+            settings.selected_model.as_str(),
+            dictation::FAST_MODEL | dictation::RESPONSIVE_MODEL
+        )
         && matches!(
             settings.model_unload_timeout,
             settings::ModelUnloadTimeout::Min15

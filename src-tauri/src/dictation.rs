@@ -6,6 +6,11 @@ pub const FAST_MODEL: &str =
 pub const ACCURATE_MODEL: &str =
     "handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf";
 
+pub const RESPONSIVE_MODEL: &str =
+    "handy-computer/nemotron-speech-streaming-en-0.6b-gguf/nemotron-speech-streaming-en-0.6b-Q8_0.gguf";
+pub const BALANCED_MODEL: &str =
+    "handy-computer/parakeet-tdt-0.6b-v2-gguf/parakeet-tdt-0.6b-v2-Q8_0.gguf";
+
 static CONFIGURATION: Mutex<()> = Mutex::new(());
 
 /// Serialize model selection with the recording-start settings snapshot.
@@ -46,13 +51,18 @@ pub struct DictationPreset {
 #[tauri::command]
 #[specta::specta]
 pub fn get_dictation_presets() -> Vec<DictationPreset> {
-    [("fast", FAST_MODEL), ("accurate", ACCURATE_MODEL)]
-        .into_iter()
-        .map(|(id, model_id)| DictationPreset {
-            id: id.into(),
-            model_id: model_id.into(),
-        })
-        .collect()
+    [
+        ("fast", FAST_MODEL),
+        ("accurate", ACCURATE_MODEL),
+        ("responsive", RESPONSIVE_MODEL),
+        ("balanced", BALANCED_MODEL),
+    ]
+    .into_iter()
+    .map(|(id, model_id)| DictationPreset {
+        id: id.into(),
+        model_id: model_id.into(),
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -63,7 +73,8 @@ mod tests {
     fn presets_resolve_to_pinned_catalog_files() {
         let catalog: serde_json::Value =
             serde_json::from_str(include_str!("catalog/catalog.json")).unwrap();
-        for id in [FAST_MODEL, ACCURATE_MODEL] {
+        for preset in get_dictation_presets() {
+            let id = preset.model_id;
             let (repo, filename) = id.rsplit_once('/').unwrap();
             let model = catalog["models"]
                 .as_array()
@@ -71,6 +82,10 @@ mod tests {
                 .iter()
                 .find(|m| m["id"] == repo)
                 .unwrap();
+            assert_eq!(
+                model["capabilities"]["streaming"],
+                matches!(id.as_str(), FAST_MODEL | RESPONSIVE_MODEL)
+            );
             assert_eq!(model["revision"].as_str().unwrap().len(), 40);
             let file = model["files"]
                 .as_array()

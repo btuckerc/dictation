@@ -1,6 +1,6 @@
 # Dictation
 
-Private, Mac-first technical dictation, built on [Handy v0.9.7](https://github.com/cjpais/Handy/releases/tag/v0.9.7). Local speech recognition, two presets, and optional text cleanup through an existing inference server. No subscription or new hosted speech service.
+Private, Mac-first technical dictation, built on [Handy v0.9.7](https://github.com/cjpais/Handy/releases/tag/v0.9.7). Local speech recognition, two starter presets, and optional text cleanup through an existing inference server. No subscription or new hosted speech service.
 
 <p align="center">
   <img src="docs/images/orb-rainbow.gif" width="480" alt="The Dynamic Orb recording overlay: a dark glass capsule appears, a rainbow light ripples as you speak, a cursor grabs the edge and pulls out a drop that melts back, and the light swirls while transcribing.">
@@ -11,11 +11,13 @@ Private, Mac-first technical dictation, built on [Handy v0.9.7](https://github.c
 - **Plain dictation:** offline after models are downloaded.
 - **Optional cleanup:** an OpenAI-compatible endpoint, such as nous. Only the cleanup shortcut sends the transcript. Network cleanup has a three-second deadline; errors, empty responses, and timeouts retain the plain transcript and show a notice.
 
+General also offers **Responsive** (Nemotron Speech Streaming English) for a shorter wait after speaking and **Balanced** (Parakeet TDT v2) for whole-recording English recognition. Both are optional downloads. [Compare speed and errors on the M4 Mini](docs/model-screening.md).
+
 “Accurate” names the vocabulary-aware preset; it is not a promise that it wins on every utterance. [Measured baseline and limitations](docs/benchmark-baseline.md). The CLI screening is encouraging; real microphone accuracy, full recording-to-paste latency, battery use, and non-Mac builds still need acceptance testing.
 
 ## Which shortcut keeps my transcript on my Mac?
 
-After downloading a model, use **Option+Space** for plain dictation. Both
+After downloading a model, use **Option+Space** for plain dictation. All four
 presets recognize speech locally. To fix a recurring spelling without a
 server, add a rule under **Dictionary → Replacements**.
 
@@ -69,8 +71,8 @@ The release builder requires clean committed source, native Apple Silicon, an in
 
 First launch uses a compact Connect → Prepare → Try it flow, with permission recovery, cancellable model downloads, and an optional live shortcut trial. See [onboarding design and corner cases](docs/onboarding.md).
 
-1. Choose Fast or Accurate in General. Model selection waits for a successful load and is rejected while dictation is busy.
-2. Add project names and identifiers to Custom Words. Accurate supplies these to the recognizer; both presets retain Dictation's text correction behavior.
+1. Start with Fast or Accurate. General also offers Responsive and Balanced. Model selection waits for a successful load and is rejected while dictation is busy.
+2. Add project names and identifiers to Custom Words. Accurate supplies these to the recognizer. All four presets use Dictation's text corrections.
 3. Default Mac shortcut: **Option+Space** for plain dictation. Push-to-talk/toggle behavior and shortcuts are configurable.
 4. Optionally save the existing server URL and model in General → Cleanup. For this setup: `http://nous:8080/v1`, model `Ornith-1.5-9B-Q5_K_M`. Save enables configuration; it does not prove server connectivity. Use **Option+Shift+Space** for cleanup. Plain dictation still works without the server.
 5. Review text before sending. Cleanup cannot reliably reconstruct misrecognized terms. History retains transcripts and, according to retention settings, recordings; configure retention in Advanced.

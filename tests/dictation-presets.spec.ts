@@ -151,3 +151,20 @@ for (const scenario of ["retention", "retention-error"]) {
     await expect(page.getByRole("button", { name: expected })).toBeVisible();
   });
 }
+
+test("alternate models are opt-in after onboarding", async ({ page }) => {
+  await page.goto("/tests/fixtures/presets.html");
+  await expect(page.locator("[data-preset]")).toHaveCount(2);
+  await page.goto("/tests/fixtures/presets.html?scenario=cleanup");
+  for (const name of [
+    "Responsive · Nemotron",
+    "Balanced · Parakeet TDT",
+    "Fast · Parakeet",
+  ]) {
+    const preset = card(page, name);
+    await preset.getByRole("button", { name: "Select", exact: true }).click();
+    await expect(
+      preset.getByRole("button", { name: "Selected", exact: true }),
+    ).toBeVisible();
+  }
+});

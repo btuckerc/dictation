@@ -38,6 +38,8 @@ mockIPC((command, args) => {
     return [
       { id: "fast", model_id: "fast-model" },
       { id: "accurate", model_id: "accurate-model" },
+      { id: "responsive", model_id: "nemotron-model" },
+      { id: "balanced", model_id: "tdt-model" },
     ];
   if (command === "change_post_process_base_url_setting")
     throw new Error("Cannot save endpoint");
@@ -65,6 +67,8 @@ useModelStore.setState({
   models: [
     { id: "fast-model", is_downloaded: true },
     { id: "accurate-model", is_downloaded: true },
+    { id: "nemotron-model", is_downloaded: true },
+    { id: "tdt-model", is_downloaded: true },
   ] as ModelInfo[],
   loadModels: async () => {},
   selectModel: async (id) => {

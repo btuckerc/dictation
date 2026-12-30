@@ -1,5 +1,5 @@
 import { HelpTooltip } from "../../ui/HelpTooltip";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { useModelStore } from "@/stores/modelStore";
@@ -98,33 +98,12 @@ export const DictationPresets: React.FC<DictationPresetsProps> = ({
     initializedCleanup.current = true;
   }, [settings]);
 
-  const presetById = useMemo(
-    () => new Map(presets.map((preset) => [preset.id, preset])),
-    [presets],
-  );
+  const visiblePresets = onSelected
+    ? presets.filter(({ id }) => id === "fast" || id === "accurate")
+    : presets;
 
-  const presetDetails = [
-    {
-      id: "fast",
-      name: t("dictation.presets.fast.name"),
-      description: t("dictation.presets.fast.description"),
-    },
-    {
-      id: "accurate",
-      name: t("dictation.presets.accurate.name"),
-      description: t("dictation.presets.accurate.description"),
-    },
-  ];
-
-  const handlePresetAction = async (presetId: string) => {
-    const preset = presetById.get(presetId);
-    if (
-      !preset ||
-      disabled ||
-      busy.current ||
-      downloadingModels[preset.model_id]
-    )
-      return;
+  const handlePresetAction = async (preset: DictationPreset) => {
+    if (disabled || busy.current || downloadingModels[preset.model_id]) return;
     busy.current = true;
     const token = ++operation.current;
     setActiveModelId(preset.model_id);
@@ -212,19 +191,13 @@ export const DictationPresets: React.FC<DictationPresetsProps> = ({
         description={t("dictation.presets.description")}
       >
         <div className="grid gap-3 p-4 sm:grid-cols-2">
-          {presetDetails.map((preset) => {
-            const modelId = presetById.get(preset.id)?.model_id;
-            const model = modelId
-              ? models.find((candidate) => candidate.id === modelId)
-              : undefined;
+          {visiblePresets.map((preset) => {
+            const modelId = preset.model_id;
+            const model = models.find((candidate) => candidate.id === modelId);
             const isActive = modelId === currentModel;
             const isBusy = modelId === activeModelId;
-            const progress = modelId
-              ? downloadProgress[modelId]?.percentage
-              : undefined;
-            const isDownloading = modelId
-              ? Boolean(downloadingModels[modelId])
-              : false;
+            const progress = downloadProgress[modelId]?.percentage;
+            const isDownloading = Boolean(downloadingModels[modelId]);
 
             return (
               <div
@@ -239,8 +212,12 @@ export const DictationPresets: React.FC<DictationPresetsProps> = ({
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h3 className="font-medium text-text">{preset.name}</h3>
-                      <HelpTooltip text={preset.description} />
+                      <h3 className="font-medium text-text">
+                        {t(`dictation.presets.${preset.id}.name`)}
+                      </h3>
+                      <HelpTooltip
+                        text={t(`dictation.presets.${preset.id}.description`)}
+                      />
                     </div>
                   </div>
                   {isActive && (
@@ -265,7 +242,7 @@ export const DictationPresets: React.FC<DictationPresetsProps> = ({
                           })}
                     </span>
                   )}
-                  {isDownloading && modelId && (
+                  {isDownloading && (
                     <Button
                       size="sm"
                       variant="secondary"
@@ -280,15 +257,11 @@ export const DictationPresets: React.FC<DictationPresetsProps> = ({
                     size="sm"
                     variant={isActive ? "secondary" : "primary"}
                     disabled={
-                      disabled ||
-                      activeModelId !== null ||
-                      isDownloading ||
-                      !modelId ||
-                      presets.length === 0
+                      disabled || activeModelId !== null || isDownloading
                     }
                     onClick={(event) => {
                       event.stopPropagation();
-                      void handlePresetAction(preset.id);
+                      void handlePresetAction(preset);
                     }}
                   >
                     {isBusy
