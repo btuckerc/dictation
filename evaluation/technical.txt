@@ -1,0 +1,13 @@
+Keep the cache warm but do not persist the session after the last window closes.
+Move the Rust compiler and the Blood toolchain to the new Mac Mini.
+Run the GitHub Actions workflow twice and compare the median latency.
+Paste into ChatGPT and then switch back to the terminal without pressing enter.
+Remove the feature flag on Tuesday, sorry, I meant Thursday.
+Make the database migration idempotent and keep the PostgreSQL schema intact.
+Pin the JavaScript dependency and rerun the TypeScript compiler.
+Send the request to localhost and do not print the response body.
+Do not deploy to production until the integration tests pass.
+Use a smaller batch size for the speech recognition model on Apple Silicon.
+Restart the Docker container, inspect the logs, and check the health endpoint.
+Save the original clipboard contents before you replace the selected text.
+Refactor the TypeScript API client to use an AbortController. Keep the PostgreSQL migration idempotent. Do not change the OAuth callback URL. Add a regression test for the null user ID.

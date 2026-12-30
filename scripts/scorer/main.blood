@@ -35,7 +35,7 @@ fn score(a: [u8], b: [u8]) -> u64 {
             }
             // One-word lookahead can miss an entire inserted phrase.
             // Try a concrete shifted alignment before the full matrix.
-            if width > budget && shorter >= 512 {
+            if width > budget && (shorter >= 512 || (shorter >= 32 && m != n)) {
                 width = block_bound(a, b, m, n, budget)
             }
             if width <= budget {

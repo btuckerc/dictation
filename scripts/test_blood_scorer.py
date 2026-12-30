@@ -76,6 +76,15 @@ class BloodScorerTests(unittest.TestCase):
         pairs.extend([(words, words), ([], words), (words, []), ([], [])])
         self.assert_parity(pairs)
 
+    def test_short_dictation_with_inserted_phrase(self):
+        pairs = []
+        for size in (31, 32, 33, 64, 96, 127, 128):
+            words = list(map(str, range(size)))
+            for gap in (2, 4, size // 4, size // 4 + 1):
+                longer = words[:3] + ["extra"] * gap + words[3:-1] + ["changed"]
+                pairs.extend([(words, longer), (longer, words)])
+        self.assert_parity(pairs)
+
     def test_shifted_blocks_and_false_anchors(self):
         words = list(map(str, range(520)))
         added = words[:20] + ["added"] * 65 + words[20:-1] + ["end"]

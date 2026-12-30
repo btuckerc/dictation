@@ -49,8 +49,9 @@ below 128 words, 32 edits up to 511 words, then half the shorter length.
 On longer pairs, a greedy alignment can miss a cheap shift. When the bound
 exceeds 32 edits and both sides have at least 128 words, the scorer still
 tries a 32-edit band if the length difference permits. When the greedy
-bound exceeds its budget and both sides have at least 512 words, the
-helper looks for four matching words after a skipped block. It charges
+bound exceeds its budget, the helper looks for four matching words after
+a skipped block. This applies to unequal lengths from 32 words per side
+and equal lengths from 512 words per side. It charges
 the skipped words, all later mismatches and the unmatched remainder.
 That concrete edit script bounds the search even when repeated words
 suggest a misleading match. The helper returns

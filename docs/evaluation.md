@@ -49,3 +49,19 @@ Run the unit tests with:
 ```sh
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
+
+## Streaming and difficult clips
+
+Use one path per line in a private list of mono PCM16 16 kHz WAVs. The replay example reads the list from stdin, initializes the model once, and writes JSONL with transcripts and timing. The optional arguments after the model are language and thread count. Use the same paths in each run, remove warmups and keep private output out of source control.
+
+```sh
+umask 077
+mkdir -p evaluation/results
+cargo run --release --manifest-path src-tauri/Cargo.toml --example replay_stream -- "$FAST" en < files.txt > evaluation/results/fast.jsonl
+cargo run --release --manifest-path src-tauri/Cargo.toml --example replay_stream -- "$NEMOTRON" en < files.txt > evaluation/results/nemotron.jsonl
+python3 scripts/rank-recordings.py evaluation/results/{fast,nemotron}.jsonl
+```
+
+The ranker also accepts transcribe-cli batch JSONL. It uses the first occurrence per path, requires the same clip set and averages word edit distance divided by the longer word count over all model pairs. The existing optional Blood scorer handles large batches. Higher disagreement identifies clips to review. Shared mistakes remain invisible. Listen before reading any hypotheses, write independent references, and score those separately. Paths in the report can be sensitive.
+
+See the [M4 screening](model-screening.md) for the measured tradeoffs.
