@@ -817,7 +817,6 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                     Duration::from_millis(paste_delay_ms),
                     Duration::from_millis(paste_delay_after_ms),
                     settings.clipboard_handling == ClipboardHandling::CopyToClipboard,
-                    || write_text_to_clipboard(&app_handle, &text),
                     || {
                         let chord = input::PasteChord::for_method(&paste_method)?;
                         with_enigo(&app_handle, |enigo| {

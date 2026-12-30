@@ -1,4 +1,4 @@
-//! macOS picks one insertion channel before issuing any edit.
+//! macOS guards one paste shortcut against focus and clipboard changes.
 //! Windows uses delayed clipboard rendering and waits for a read receipt.
 
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -51,7 +51,6 @@ pub(crate) struct TxState {
     /// the platform modules).
     pub cancelled: bool,
     /// The post-paste Enter (auto-submit) has been sent for this transaction.
-    /// (Read on Windows; the macOS path settles via `MacPending::settled`.)
     #[allow(dead_code)]
     pub auto_submit_sent: bool,
     /// First post-injection receipt has been logged.
@@ -105,7 +104,7 @@ pub(crate) enum WaitDecision {
 }
 
 /// Pure decision: given the current transaction state, keep waiting for the
-/// target to read, or finish now. Both platform event loops call this.
+/// target to read, or finish now. Used by the Windows event loop.
 pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
     if state.ownership_lost || state.cancelled {
         return WaitDecision::Finish;
